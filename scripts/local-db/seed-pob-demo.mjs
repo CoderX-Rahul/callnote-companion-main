@@ -18,7 +18,7 @@ const sql = postgres(databaseUrl, { max: 1, prepare: false });
 function rupeesToPaise(value) {
   const [whole, fraction = ""] = String(value).split(".");
   if (!/^\d+$/.test(whole) || !/^\d{0,2}$/.test(fraction))
-    throw new Error("Invalid fictional MRP value.");
+    throw new Error("Invalid fictional catalog price.");
   return BigInt(whole) * 100n + BigInt((fraction + "00").slice(0, 2));
 }
 function percentToBasisPoints(value) {
@@ -33,6 +33,7 @@ const seeds = [
     doctor_id: "DR-1001",
     product_id: "PR-201",
     quantity: 20,
+    demo_ptr: 90,
     date: "2026-11-10",
     evidence: "Booked 20 Cardiovex with 10+1 offer",
     scheme: "10+1",
@@ -42,6 +43,7 @@ const seeds = [
     doctor_id: "DR-1003",
     product_id: "PR-202",
     quantity: 12,
+    demo_ptr: 130,
     date: "2026-11-12",
     evidence: "Booked 12 Cardiovex Plus at 5% discount",
     scheme: "5%",
@@ -54,12 +56,14 @@ try {
       const marker = `[FIELDIQ-POB-DEMO-2026-11:${seed.employee_code}]`;
       const existing =
         await tx`select id from public.call_reports where original_note like ${`${marker}%`} limit 1`;
+      await tx`update public.products set ptr=${seed.demo_ptr}
+        where id=${seed.product_id} and ptr is null`;
       if (existing.length) return;
       const [profile] =
         await tx`select id,user_id,organization_id,full_name from public.mr_profiles where employee_code=${seed.employee_code}`;
       if (!profile) throw new Error(`Missing ${seed.employee_code}; run db:local:seed first.`);
       const [product] =
-        await tx`select id,name,mrp from public.products where id=${seed.product_id}`;
+        await tx`select id,name,mrp,ptr from public.products where id=${seed.product_id}`;
       if (!product || product.mrp == null)
         throw new Error(`Missing MRP for ${seed.product_id}; apply local migrations first.`);
       const [doctor] = await tx`select name from public.doctors where id=${seed.doctor_id}`;
@@ -80,6 +84,8 @@ try {
       const discountBasisPoints = percentToBasisPoints(discountPct ?? 0);
       const netPaise = (grossPaise * (10_000n - discountBasisPoints) + 5_000n) / 10_000n;
       const lineValue = Number(netPaise) / 100;
+      const ptrPaise = BigInt(seed.quantity) * rupeesToPaise(product.ptr);
+      const ptrValue = Number((ptrPaise * (10_000n - discountBasisPoints) + 5_000n) / 10_000n) / 100;
       const pob = {
         lines: [
           {
@@ -94,6 +100,8 @@ try {
             unit_mrp_snapshot: Number(product.mrp),
             discount_pct_snapshot: discountPct,
             line_value: lineValue,
+            unit_ptr_snapshot: Number(product.ptr),
+            ptr_line_value: ptrValue,
             stated_unit_price: null,
             evidence,
             warnings: [],

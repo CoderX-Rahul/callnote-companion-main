@@ -63,12 +63,14 @@ export type DraftRequestStore = {
     leaseUpdatedAt: string,
     reportId: string,
     updatedAt: string,
+    modelUsed?: string,
   ): Promise<boolean>;
   fail(
     clientDraftId: string,
     leaseUpdatedAt: string,
     errorKind: string,
     updatedAt: string,
+    errorCode?: string,
   ): Promise<void>;
   findReport(clientDraftId: string): Promise<string | null>;
 };
@@ -79,7 +81,8 @@ export async function runIdempotentDraft(options: {
   noteSha: string;
   staleAfterMs: number;
   store: DraftRequestStore;
-  createReport: () => Promise<{ reportId: string; reused?: boolean }>;
+  createReport: () => Promise<{ reportId: string; reused?: boolean; modelUsed?: string }>;
+  getErrorCode?: (error: unknown) => string | undefined;
   getErrorKind: (error: unknown) => string;
   getErrorMessage?: (error: unknown, kind: string) => string;
   now?: () => number;
@@ -106,6 +109,7 @@ export async function runIdempotentDraft(options: {
         lease.updated_at,
         created.reportId,
         isoNow(),
+        created.modelUsed,
       );
       if (!completed) {
         const racedReport = await options.store.findReport(options.clientDraftId);
@@ -120,6 +124,7 @@ export async function runIdempotentDraft(options: {
           lease.updated_at,
           options.getErrorKind(error),
           isoNow(),
+          options.getErrorCode?.(error),
         );
       } catch {
         // Do not replace the safe result with database/provider details.

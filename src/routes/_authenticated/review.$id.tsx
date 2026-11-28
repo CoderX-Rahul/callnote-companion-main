@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { queryOptions, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ArrowLeft, CheckCircle2, HelpCircle, Loader2, Save, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell, StatusBadge, fmtDate, fmtDateTime } from "@/components/AppShell";
@@ -15,6 +15,7 @@ import { readIntelligence } from "@/lib/report-intelligence";
 import { ReportEffectiveness } from "@/components/ReportEffectiveness";
 import { readEffectiveness } from "@/lib/report-effectiveness";
 import { readPob } from "@/lib/pob";
+import { removeLocalReview } from "@/lib/local-drafts";
 import { ReportPob } from "@/components/ReportPob";
 
 const masterQ = queryOptions({ queryKey: ["master"], queryFn: () => getMasterData(), staleTime: Infinity });
@@ -72,9 +73,13 @@ function Field({ label, known, required, children }: { label: string; known: boo
 
 function Review() {
   const { id } = Route.useParams();
+  const { user } = Route.useRouteContext();
   const { data: master } = useSuspenseQuery(masterQ);
   const { data } = useSuspenseQuery(reportQ(id));
   const r = data.report;
+  useEffect(() => {
+    if (r.status === "approved" && r.can_edit) clearReviewReceipt(user.id, r.id);
+  }, [r.status, r.can_edit, r.id, user.id]);
   if (r.status === "approved" || !r.can_edit) return <ReadOnlyReportView data={data} />;
   return <DraftForm key={r.updated_at} data={data} master={master} />;
 }
@@ -82,8 +87,18 @@ function Review() {
 type ReportData = Awaited<ReturnType<typeof getReport>>;
 type Master = Awaited<ReturnType<typeof getMasterData>>;
 
+function clearReviewReceipt(userId: string, reportId: string) {
+  try {
+    return removeLocalReview(userId, reportId);
+  } catch {
+    // Browser storage must not affect a successful server save.
+    return false;
+  }
+}
+
 function DraftForm({ data, master }: { data: ReportData; master: Master }) {
   const r = data.report;
+  const { user } = Route.useRouteContext();
   const local = toLocalInput(r.call_datetime);
   const [callDate, setCallDate] = useState(r.call_date_only ?? local.slice(0, 10));
   const [callTime, setCallTime] = useState(local.slice(11, 16));
@@ -126,9 +141,10 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
     setBusy(approve ? "approve" : "save");
     try {
       await save({ data: { id: r.id, fields, approve, intelligence, effectiveness, pob, expectedUpdatedAt: r.updated_at } });
+      const wasQueued = approve && clearReviewReceipt(user.id, r.id);
       await qc.invalidateQueries();
-      toast.success(approve ? "Report approved" : "Draft saved");
-      if (approve) nav({ to: "/" });
+      toast.success(approve ? "Report approved and synced" : "Draft saved");
+      if (approve) nav({ to: wasQueued ? "/new" : "/" });
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Save failed");
     } finally {
@@ -232,8 +248,9 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
           onClick={async () => {
             if (!confirm("Delete this draft?")) return;
             await del({ data: { id: r.id } });
+            const wasQueued = clearReviewReceipt(user.id, r.id);
             await qc.invalidateQueries();
-            nav({ to: "/" });
+            nav({ to: wasQueued ? "/new" : "/" });
           }}
           className="flex h-11 w-full items-center justify-center gap-2 text-sm text-destructive"
         >
@@ -249,7 +266,7 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
               {busy === "save" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Save className="h-5 w-5" />} Save
             </Button>
             <Button className="h-14 rounded-2xl text-base" disabled={!!busy || missing.length > 0} onClick={() => submit(true)}>
-              {busy === "approve" ? <Loader2 className="h-5 w-5 animate-spin" /> : <CheckCircle2 className="h-5 w-5" />} Approve report
+              {busy === "approve" ? <Loader2 className="h-5 w-5 animate-spin" /> : <CheckCircle2 className="h-5 w-5" />} Approve and sync
             </Button>
           </div>
         </div>

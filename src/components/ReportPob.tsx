@@ -1,7 +1,6 @@
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
-  computePobLine,
   normalizePob,
   type PobDocument,
   type PobLine,
@@ -45,7 +44,7 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
       <div>
         <h2 className="text-lg font-semibold">
           Orders (POB){" "}
-          <span className="text-xs font-normal text-muted-foreground">Optional · at MRP</span>
+          <span className="text-xs font-normal text-muted-foreground">Optional · at PTR</span>
         </h2>
         <p className="mt-1 text-sm text-muted-foreground">
           Record only order discussions explicitly stated in the note. POB never blocks approval.
@@ -56,11 +55,6 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
       )}
       {value.lines.map((line, index) => {
         const choices = validSchemes(line.product_id);
-        const preview = computePobLine({
-          quantity: line.quantity,
-          unitMrp: line.unit_mrp_snapshot,
-          discountPct: line.discount_pct_snapshot,
-        });
         return (
           <article key={index} className="space-y-3 rounded-xl border bg-card p-4">
             <header className="flex items-center justify-between gap-2">
@@ -94,8 +88,8 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
                     <option value="">Unknown product</option>
                     {products.map((product) => (
                       <option key={product.id} value={product.id}>
-                        {product.name} · MRP{" "}
-                        {money(product.mrp == null ? null : Number(product.mrp))}
+                        {product.name} · PTR{" "}
+                        {money(product.ptr == null ? null : Number(product.ptr))}
                       </option>
                     ))}
                   </select>
@@ -166,8 +160,8 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
                     <div className="font-semibold">{line.free_quantity ?? "Unknown"}</div>
                   </div>
                   <div>
-                    Line value at MRP{" "}
-                    <div className="font-semibold">{money(preview.lineValue)}</div>
+                    Line value at PTR{" "}
+                    <div className="font-semibold">{money(line.ptr_line_value ?? null)}</div>
                   </div>
                 </div>
                 <label className="block text-sm">
@@ -200,7 +194,8 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
                   Scheme: {line.scheme_mention ?? "None stated"} · Free units:{" "}
                   {line.free_quantity ?? "Unknown"}
                 </div>
-                <div>Value at MRP: {money(line.line_value)}</div>
+                <div>Unit PTR: {money(line.unit_ptr_snapshot ?? null)}</div>
+                <div>Value at PTR: {money(line.ptr_line_value ?? null)}</div>
                 <div>Evidence: {line.evidence ?? "Unknown"}</div>
                 {line.warnings.map((warning) => (
                   <div className="text-warning" key={warning}>

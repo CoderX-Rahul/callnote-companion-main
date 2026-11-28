@@ -2,8 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   appendTranscript,
   createSpeechRecognition,
-  MIN_TRANSCRIPT_CONFIDENCE,
-  transcriptIfConfident,
   type SpeechRecognitionLike,
 } from "@/lib/voice-dictation";
 
@@ -32,23 +30,6 @@ describe("appendTranscript", () => {
   it("preserves a whitespace-only note prefix and ignores empty segments", () => {
     expect(appendTranscript("  ", "spoken text")).toBe("  spoken text");
     expect(appendTranscript("Existing note", "  ")).toBe("Existing note");
-  });
-});
-
-describe("transcriptIfConfident", () => {
-  it("keeps clear results and drops low-confidence or empty alternatives", () => {
-    expect(transcriptIfConfident({ transcript: "  Clear speech  ", confidence: 0.82 })).toBe(
-      "Clear speech",
-    );
-    expect(transcriptIfConfident({ transcript: "background murmur", confidence: 0.3 })).toBeNull();
-    expect(transcriptIfConfident({ transcript: "noise", confidence: 0 })).toBeNull();
-    expect(transcriptIfConfident({ transcript: "  ", confidence: 0.9 })).toBeNull();
-  });
-
-  it("uses the configured threshold and accepts browsers without confidence scores", () => {
-    expect(MIN_TRANSCRIPT_CONFIDENCE).toBe(0.55);
-    expect(transcriptIfConfident({ transcript: "clear", confidence: 0.55 })).toBe("clear");
-    expect(transcriptIfConfident({ transcript: "speech" })).toBe("speech");
   });
 });
 

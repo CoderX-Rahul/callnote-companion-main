@@ -1,12 +1,18 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { queryOptions, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
+import { useState } from "react";
 import { Check } from "lucide-react";
+import { toast } from "sonner";
 import { AppShell, PageHeader, fmtDate } from "@/components/AppShell";
+import { Button } from "@/components/ui/button";
 import { listFollowUps, setFollowUpDone } from "@/lib/reports.functions";
 import { todayIST } from "@/lib/report-rules";
 
-const fuQ = queryOptions({ queryKey: ["followups"], queryFn: () => listFollowUps() });
+const fuQ = (done = false, page = 0) => queryOptions({
+  queryKey: ["followups", done, page],
+  queryFn: () => listFollowUps({ data: { done, page } }),
+});
 
 export const Route = createFileRoute("/_authenticated/followups")({
   head: () => ({
@@ -19,24 +25,28 @@ export const Route = createFileRoute("/_authenticated/followups")({
       { property: "og:description", content: "Upcoming follow-up tasks from approved call reports." },
     ],
   }),
-  loader: ({ context }) => context.queryClient.ensureQueryData(fuQ),
+  loader: ({ context }) => context.queryClient.ensureQueryData(fuQ()),
   component: FollowUps,
 });
 
 function FollowUps() {
-  const { data } = useSuspenseQuery(fuQ);
+  const [done, setDone] = useState(false);
+  const [page, setPage] = useState(0);
+  const { data, isFetching, isError, refetch } = useQuery(fuQ(done, page));
   const toggle = useServerFn(setFollowUpDone);
   const qc = useQueryClient();
   const today = todayIST();
-  const open = data.filter((f) => !f.follow_up_done);
-  const done = data.filter((f) => f.follow_up_done);
 
   async function set(id: string, v: boolean) {
-    await toggle({ data: { id, done: v } });
-    qc.invalidateQueries();
+    try {
+      await toggle({ data: { id, done: v } });
+      await qc.invalidateQueries();
+    } catch {
+      toast.error("Could not update follow-up. Please try again.");
+    }
   }
 
-  const Item = ({ f }: { f: (typeof data)[number] }) => {
+  const Item = ({ f }: { f: NonNullable<typeof data>["rows"][number] }) => {
     const overdue = !f.follow_up_done && f.follow_up_due && f.follow_up_due < today;
     return (
       <div className="flex items-center gap-3 rounded-2xl bg-card p-4 shadow-card">
@@ -66,13 +76,32 @@ function FollowUps() {
   return (
     <AppShell>
       <PageHeader title="Follow-ups" subtitle="From approved reports" />
-      {open.length === 0 && <p className="py-6 text-center text-sm text-muted-foreground">Nothing pending. 🎉</p>}
-      <div className="space-y-2">{open.map((f) => <Item key={f.id} f={f} />)}</div>
-      {done.length > 0 && (
-        <>
-          <h2 className="mb-2 mt-6 text-sm font-semibold text-muted-foreground">Completed</h2>
-          <div className="space-y-2">{done.map((f) => <Item key={f.id} f={f} />)}</div>
-        </>
+      <div className="mb-4 flex gap-2" role="group" aria-label="Follow-up status">
+        {[false, true].map((completed) => (
+          <Button
+            key={String(completed)}
+            aria-pressed={done === completed}
+            variant={done === completed ? "default" : "outline"}
+            onClick={() => { setDone(completed); setPage(0); }}
+          >
+            {completed ? "Completed" : "Pending"}
+          </Button>
+        ))}
+      </div>
+      {!data && isFetching && <p role="status">Loading follow-ups…</p>}
+      {isError && <Button variant="outline" onClick={() => void refetch()}>Retry loading follow-ups</Button>}
+      {data?.rows.length === 0 && (
+        <p className="py-6 text-center text-sm text-muted-foreground">
+          {page ? "No follow-ups on this page." : done ? "No completed follow-ups yet." : "Nothing pending."}
+        </p>
+      )}
+      <div className="space-y-2">{data?.rows.map((f) => <Item key={f.id} f={f} />)}</div>
+      {(page > 0 || data?.hasNext) && (
+        <nav aria-label="Follow-up pages" className="mt-4 flex items-center justify-between gap-2">
+          <Button variant="outline" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</Button>
+          <span className="text-sm" aria-live="polite">Page {page + 1}</span>
+          <Button variant="outline" disabled={!data?.hasNext || isFetching} onClick={() => setPage(page + 1)}>Next</Button>
+        </nav>
       )}
     </AppShell>
   );

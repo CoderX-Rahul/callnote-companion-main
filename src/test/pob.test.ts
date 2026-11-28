@@ -12,7 +12,7 @@ import { extractionSchema } from "@/lib/ai.server";
 import { toExportCsv, EXPORT_COLUMNS } from "@/lib/report-export";
 
 const products = [
-  { id: "P1", name: "Cardiovex", mrp: "0.05" },
+  { id: "P1", name: "Cardiovex", mrp: "0.05", ptr: "0.04" },
   { id: "P2", name: "Glucorin", mrp: "1.01" },
 ];
 const schemes: ProductScheme[] = [
@@ -74,6 +74,33 @@ describe("POB calculations and normalization", () => {
     });
   });
 
+  it("uses catalog PTR, ignores a submitted line price and applies a matched discount", () => {
+    const evidence = "Booked two Glucorin at 5%";
+    const input = {
+      lines: [
+        {
+          product_id: "P2",
+          evidence,
+          quantity: 2,
+          scheme_mention: "5%",
+          status: "Booked" as const,
+          unit_ptr_snapshot: 999,
+          ptr_line_value: 999,
+        },
+      ],
+    };
+    const catalog = [{ ...products[1]!, ptr: "0.75" }];
+    expect(normalizePob(input, evidence, "2026-11-01", catalog, schemes).lines[0]).toMatchObject({
+      unit_ptr_snapshot: 0.75,
+      ptr_line_value: 1.43,
+      line_value: 1.92,
+    });
+    expect(normalizePob(input, evidence, "2026-11-01", products, schemes).lines[0]).toMatchObject({
+      unit_ptr_snapshot: null,
+      ptr_line_value: null,
+    });
+  });
+
   it("parses common master scheme expressions", () => {
     expect(parseSchemeMention("10 + 1")).toEqual({
       scheme_type: "free_goods",
@@ -114,7 +141,7 @@ describe("POB calculations and normalization", () => {
       free_quantity: 2,
       unit_mrp_snapshot: 0.05,
       line_value: 1,
-      warnings: ["Stated unit price differs from MRP"],
+      warnings: ["Stated unit price differs from catalog PTR"],
     });
     const invalidEvidence = normalizePob(
       {
@@ -218,7 +245,7 @@ describe("POB calculations and normalization", () => {
       { label: "Unassigned", approved_calls: 3 },
     ]);
     expect(rollUpByDirectReport(rows[2]!, rows, totals)[0]).toMatchObject({
-      label: "My POB",
+      label: rows[2]!.full_name,
       approved_calls: 2,
     });
   });

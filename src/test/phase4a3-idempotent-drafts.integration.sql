@@ -9,7 +9,7 @@ DECLARE
   org_id uuid;
   request_key uuid := '73000000-0000-4000-8000-000000000001';
   report_key uuid := '73000000-0000-4000-8000-000000000002';
-  report_id uuid;
+  fixture_report_id uuid;
   inserted integer;
   constraint_name text;
   relation_acl_count integer;
@@ -26,6 +26,11 @@ BEGIN
     RAISE EXCEPTION 'FAIL: identical keys were not independent for two MRs.';
   END IF;
 
+  IF EXISTS (SELECT 1 FROM public.ai_draft_requests
+             WHERE client_draft_id = request_key AND (error_code IS NOT NULL OR model_used IS NOT NULL)) THEN
+    RAISE EXCEPTION 'FAIL: new requests should default to null diagnostics.';
+  END IF;
+
   INSERT INTO public.ai_draft_requests (mr_profile_id, client_draft_id, note_sha256, status)
   VALUES (mr_one, request_key, repeat('a', 64), 'processing')
   ON CONFLICT (mr_profile_id, client_draft_id) DO NOTHING;
@@ -38,7 +43,7 @@ BEGIN
   FROM public.mr_profiles WHERE id = mr_one;
   INSERT INTO public.call_reports (organization_id, mr_profile_id, client_draft_id, updated_by, original_note, status)
   VALUES (org_id, mr_one, report_key, owner_id, 'Idempotency SQL fixture', 'draft')
-  RETURNING id INTO report_id;
+  RETURNING id INTO fixture_report_id;
 
   -- The partial unique index prevents a second call report for the same owner/key.
   BEGIN
@@ -52,7 +57,7 @@ BEGIN
 
   -- A draft key cannot be changed after insert.
   BEGIN
-    UPDATE public.call_reports SET client_draft_id = '73000000-0000-4000-8000-000000000003' WHERE id = report_id;
+    UPDATE public.call_reports SET client_draft_id = '73000000-0000-4000-8000-000000000003' WHERE id = fixture_report_id;
     RAISE EXCEPTION 'TEST FAIL: draft client key was editable.' USING ERRCODE = 'P0001';
   EXCEPTION WHEN SQLSTATE '55000' THEN
     IF SQLERRM NOT LIKE '%Client draft key is immutable%' THEN RAISE; END IF;
@@ -62,13 +67,34 @@ BEGIN
     doctor_id = 'DR-1001', call_date_only = '2026-11-17',
     product_ids = ARRAY['PR-201'], product_names = ARRAY['Cardiovex'],
     purpose = 'Idempotency lock fixture', status = 'approved', updated_by = owner_id
-  WHERE id = report_id;
+  WHERE id = fixture_report_id;
   BEGIN
-    UPDATE public.call_reports SET client_draft_id = '73000000-0000-4000-8000-000000000004' WHERE id = report_id;
+    UPDATE public.call_reports SET client_draft_id = '73000000-0000-4000-8000-000000000004' WHERE id = fixture_report_id;
     RAISE EXCEPTION 'TEST FAIL: approved report client key was editable.' USING ERRCODE = 'P0001';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN
     IF SQLERRM NOT LIKE '%Approved reports are locked%' THEN RAISE; END IF;
   END;
+
+  UPDATE public.ai_draft_requests SET status = 'failed', error_code = 'ECONNRESET'
+  WHERE mr_profile_id = mr_two AND client_draft_id = request_key;
+  UPDATE public.ai_draft_requests SET status = 'done', report_id = fixture_report_id, model_used = 'mock-fallback'
+  WHERE mr_profile_id = mr_one AND client_draft_id = request_key;
+  IF NOT EXISTS (SELECT 1 FROM public.ai_draft_requests WHERE mr_profile_id = mr_two
+                 AND client_draft_id = request_key AND error_code = 'ECONNRESET' AND model_used IS NULL)
+     OR NOT EXISTS (SELECT 1 FROM public.ai_draft_requests WHERE mr_profile_id = mr_one
+                    AND client_draft_id = request_key AND model_used = 'mock-fallback' AND error_code IS NULL) THEN
+    RAISE EXCEPTION 'FAIL: diagnostics did not round-trip independently per MR.';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM unnest(ARRAY['error_code', 'model_used']) AS columns(column_name)
+    WHERE has_column_privilege('anon', 'public.ai_draft_requests', column_name, 'SELECT,INSERT,UPDATE')
+       OR has_column_privilege('authenticated', 'public.ai_draft_requests', column_name, 'SELECT,INSERT,UPDATE')
+       OR NOT has_column_privilege('service_role', 'public.ai_draft_requests', column_name, 'SELECT')
+       OR NOT has_column_privilege('service_role', 'public.ai_draft_requests', column_name, 'UPDATE')
+  ) THEN
+    RAISE EXCEPTION 'FAIL: diagnostic column grants do not match the table.';
+  END IF;
 
   IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = 'public.ai_draft_requests'::regclass) THEN
     RAISE EXCEPTION 'FAIL: ai_draft_requests RLS is not enabled.';

@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AI_DEFAULT_LIMITS,
   AI_SDK_MAX_RETRIES,
   classifyAiError,
+  buildAiProviderOptions,
+  createAiCircuitBreaker,
+  resolveAiFallback,
+  withAiFailover,
   normalizeGeminiRequestBody,
   prefilterMaster,
   resolveAiConfig,
@@ -115,7 +119,10 @@ describe("resolveAiConfig", () => {
     });
 
     const format = normalized["response_format"] as {
-      json_schema: { strict?: boolean; schema: Record<string, any> };
+      json_schema: {
+        strict?: boolean;
+        schema: Record<string, unknown> & { properties: Record<string, unknown> };
+      };
     };
     expect(normalized["store"]).toBeUndefined();
     expect(format.json_schema.strict).toBeUndefined();
@@ -349,5 +356,268 @@ describe("resolveAiConfig", () => {
     expect(filtered.products.some((p) => p.id === "P100")).toBe(true);
     expect(filtered.doctors.length).toBeLessThanOrEqual(120);
     expect(filtered.products.length).toBeLessThanOrEqual(80);
+  });
+});
+
+describe("AI reliability v2", () => {
+  it.each([
+    "ETIMEDOUT",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "EAI_AGAIN",
+    "ECONNRESET",
+    "ECONNREFUSED",
+    "ECONNABORTED",
+    "EPIPE",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_SOCKET",
+    "UND_ERR_HEADERS_TIMEOUT",
+    "UND_ERR_BODY_TIMEOUT",
+    "ERR_STREAM_PREMATURE_CLOSE",
+  ])("classifies wrapped and bare %s", (code) => {
+    for (const error of [{ code }, { message: "fetch failed", cause: { code } }]) {
+      expect(classifyAiError(error)).toEqual({ kind: "provider_unavailable", retryable: true });
+    }
+  });
+
+  it.each(["terminated", "Cannot connect to API", "other side closed", "premature close"])(
+    "recognizes %s with or without a cause",
+    (message) => {
+      for (const cause of [undefined, { cause: { code: "UND_ERR_SOCKET" } }]) {
+        expect(classifyAiError({ message, cause }).retryable).toBe(true);
+      }
+    },
+  );
+
+  it.each(["CERT_HAS_EXPIRED", "SELF_SIGNED_CERT_IN_CHAIN", "UNABLE_TO_VERIFY_LEAF_SIGNATURE"])(
+    "rejects TLS error %s even when the wrapper is retryable",
+    (code) => {
+      for (const error of [
+        { code },
+        { message: "Cannot connect to API", isRetryable: true, cause: { code } },
+      ]) {
+        expect(classifyAiError(error)).toEqual({ kind: "auth_or_config", retryable: false });
+      }
+    },
+  );
+
+  it("uses the SDK retry hint when the cause has no known code", () => {
+    expect(classifyAiError({ cause: { isRetryable: true } })).toEqual({
+      kind: "provider_unavailable",
+      retryable: true,
+    });
+  });
+
+  it.each(["gemini-2.5-pro-preview", "google/gemini-3-pro", "gemini-3.1-flash", "gemini-3"])(
+    "omits automatic and explicit none for %s",
+    (model) => {
+      const baseURL = "https://generativelanguage.googleapis.com/v1beta/openai";
+      expect(buildAiProviderOptions(model, baseURL, {})).toBeUndefined();
+      expect(
+        buildAiProviderOptions(model, baseURL, { AI_REASONING_EFFORT: "none" }),
+      ).toBeUndefined();
+    },
+  );
+
+  it("resolves fallback capabilities and keeps credentials scoped to their provider", () => {
+    const env = {
+      AI_MODEL: "gemini-2.5-flash",
+      AI_API_KEY: "primary-placeholder",
+      AI_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai",
+      AI_FALLBACK_MODEL: "gemini-2.5-pro",
+    };
+    const primary = resolveAiConfig(env);
+    expect(resolveAiFallback(env, primary)).toMatchObject({
+      model: env.AI_FALLBACK_MODEL,
+      apiKey: env.AI_API_KEY,
+      baseURL: env.AI_BASE_URL,
+      providerOptions: undefined,
+    });
+    expect(() =>
+      resolveAiFallback({ ...env, AI_FALLBACK_BASE_URL: "https://fallback.invalid" }, primary),
+    ).toThrow(expect.objectContaining({ kind: "auth_or_config" }));
+    expect(
+      resolveAiFallback(
+        {
+          ...env,
+          AI_FALLBACK_MODEL: "compatible",
+          AI_FALLBACK_BASE_URL: "https://fallback.invalid",
+          AI_FALLBACK_API_KEY: "fallback-placeholder",
+        },
+        primary,
+      ),
+    ).toMatchObject({
+      model: "compatible",
+      apiKey: "fallback-placeholder",
+      baseURL: "https://fallback.invalid",
+      providerOptions: { openai: { store: false } },
+    });
+  });
+
+  const limits = { timeoutMs: 5_000, maxRetries: 4, totalDeadlineMs: 90_000 };
+
+  it("exhausts primary retries and succeeds on fallback within the shared deadline", async () => {
+    let time = 0;
+    const calls: number[] = [];
+    const result = await withAiFailover(
+      async (_signal, attempt) => {
+        calls.push(attempt);
+        throw { statusCode: 503 };
+      },
+      async (_signal, attempt) => {
+        calls.push(attempt);
+        return "fallback";
+      },
+      limits,
+      {
+        now: () => time,
+        sleep: async (delay) => {
+          time += delay;
+        },
+        random: () => 0.5,
+      },
+    );
+    expect(result).toBe("fallback");
+    expect(calls).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(time).toBe(7_500);
+  });
+
+  it("bounds worst-case production attempts at five primary calls plus one fallback", async () => {
+    let time = 0;
+    const primary = vi.fn(async () => {
+      time += 30_001; // Consecutive failures never all fit in the breaker window.
+      throw { statusCode: 503 };
+    });
+    const fallback = vi.fn(async () => {
+      throw { code: "ECONNRESET", cause: { code: "DO_NOT_LOG" } };
+    });
+    await expect(
+      withAiFailover(
+        primary,
+        fallback,
+        { ...limits, timeoutMs: 45_000, totalDeadlineMs: 180_000 },
+        {
+          now: () => time,
+          breaker: createAiCircuitBreaker(() => time),
+          sleep: async () => {},
+          random: () => 0,
+        },
+      ),
+    ).rejects.toMatchObject({ errorCode: "ECONNRESET" });
+    expect(primary).toHaveBeenCalledTimes(5);
+    expect(fallback).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips fallback when less than ten seconds remain", async () => {
+    let time = 0;
+    const fallback = vi.fn();
+    const primary = async () => {
+      time = 81_000;
+      throw { statusCode: 503 };
+    };
+    await expect(
+      withAiFailover(primary, fallback, { ...limits, maxRetries: 0 }, { now: () => time }),
+    ).rejects.toMatchObject({ kind: "timeout" });
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it.each([400, 401, 403, 404, 422])(
+    "never fails over HTTP %s despite a retry hint",
+    async (statusCode) => {
+      const primary = vi.fn(async () => {
+        throw { statusCode, isRetryable: true, cause: { code: "ECONNRESET" } };
+      });
+      const fallback = vi.fn();
+      await expect(withAiFailover(primary, fallback, limits)).rejects.toMatchObject({
+        kind: [400, 422].includes(statusCode) ? "bad_request" : "auth_or_config",
+      });
+      expect(primary).toHaveBeenCalledTimes(1);
+      expect(fallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it("allows one fallback for unparsable output and none for safety blocks", async () => {
+    const fallback = vi.fn(async () => {
+      throw { name: "NoObjectGeneratedError" };
+    });
+    const primary = vi.fn(async () => {
+      throw { name: "NoObjectGeneratedError" };
+    });
+    await expect(
+      withAiFailover(primary, fallback, limits, { sleep: async () => {} }),
+    ).rejects.toMatchObject({ kind: "bad_output" });
+    expect(primary).toHaveBeenCalledTimes(2);
+    expect(fallback).toHaveBeenCalledTimes(1);
+    fallback.mockClear();
+    await expect(
+      withAiFailover(
+        async () => {
+          throw { message: "safety blocked" };
+        },
+        fallback,
+        limits,
+      ),
+    ).rejects.toMatchObject({ kind: "bad_output" });
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it("opens on the third retryable failure, allows one probe, and closes on probe success", async () => {
+    let time = 0;
+    const breaker = createAiCircuitBreaker(() => time);
+    const primary = vi.fn(async () => {
+      throw { statusCode: 503 };
+    });
+    const fallback = vi.fn(async () => "fallback");
+    const options = { breaker, now: () => time, sleep: async () => {}, random: () => 0 };
+    expect(await withAiFailover(primary, fallback, limits, options)).toBe("fallback");
+    expect(primary).toHaveBeenCalledTimes(3);
+    time = 59_999;
+    expect(await withAiFailover(primary, fallback, limits, options)).toBe("fallback");
+    expect(primary).toHaveBeenCalledTimes(3);
+    time = 60_000;
+    const finish = breaker.startAttempt();
+    expect(finish).toBeTypeOf("function");
+    expect(breaker.startAttempt()).toBeUndefined();
+    finish?.(true);
+    expect(breaker.startAttempt()).toBeUndefined();
+    time = 120_000;
+    expect(await withAiFailover(async () => "primary", fallback, limits, options)).toBe("primary");
+    expect(breaker.canRetry()).toBe(true);
+  });
+
+  it("does not count failures older than 60 seconds", () => {
+    let time = 0;
+    const breaker = createAiCircuitBreaker(() => time);
+    breaker.startAttempt()?.(true);
+    time = 40_000;
+    breaker.startAttempt()?.(true);
+    time = 80_000;
+    breaker.startAttempt()?.(true);
+    expect(breaker.canRetry()).toBe(true);
+  });
+
+  it("does not restart the budget for fallback or wait for an unresponsive model", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    try {
+      const primary = vi.fn(async () => {
+        throw { statusCode: 503 };
+      });
+      const fallback = vi.fn(() => new Promise<never>(() => {}));
+      const result = withAiFailover(
+        primary,
+        fallback,
+        { timeoutMs: 45_000, maxRetries: 1, totalDeadlineMs: 12_000 },
+        { random: () => 0.5 },
+      );
+      const assertion = expect(result).rejects.toMatchObject({ kind: "timeout" });
+      await vi.advanceTimersByTimeAsync(12_000);
+      await assertion;
+      expect(primary).toHaveBeenCalledTimes(2);
+      expect(fallback).toHaveBeenCalledTimes(1);
+      expect(Date.now()).toBe(12_000);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

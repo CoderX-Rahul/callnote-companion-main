@@ -25,6 +25,8 @@ export const pobLineSchema = z.object({
   status: z.enum(POB_STATUSES),
   free_quantity: z.number().int().nonnegative().nullable(),
   unit_mrp_snapshot: z.number().nonnegative().nullable(),
+  unit_ptr_snapshot: z.number().nonnegative().nullable().optional(),
+  ptr_line_value: z.number().nonnegative().nullable().optional(),
   discount_pct_snapshot: z.number().min(0).max(100).nullable(),
   line_value: z.number().nonnegative().nullable(),
   stated_unit_price: z.number().nonnegative().nullable(),
@@ -39,6 +41,7 @@ export type ProductForPob = {
   id: string;
   name: string;
   mrp: number | string | null;
+  ptr?: number | string | null;
   category?: string | null;
 };
 export type ProductScheme = {
@@ -221,12 +224,16 @@ export function normalizePob(
           ? (eligible[0]?.id ?? null)
           : null;
     const selected = eligible.find((scheme) => scheme.id === selectedId) ?? null;
-    const calculation = computePobLine({
+    const linePricing = {
       quantity,
-      unitMrp: product?.mrp ?? null,
       discountPct: selected?.scheme_type === "discount_percent" ? selected.discount_pct : null,
       buyQty: selected?.scheme_type === "free_goods" ? selected.buy_qty : null,
       freeQty: selected?.scheme_type === "free_goods" ? selected.free_qty : null,
+    };
+    const calculation = computePobLine({ ...linePricing, unitMrp: product?.mrp ?? null });
+    const { lineValue: ptrLineValue } = computePobLine({
+      ...linePricing,
+      unitMrp: product?.ptr ?? null,
     });
     const warnings: string[] = [];
     if (schemeMention && !parsedMention) warnings.push("Unrecognized scheme mention");
@@ -234,10 +241,10 @@ export function normalizePob(
     else if (eligible.length > 1 && !selectedId) warnings.push("Ambiguous scheme match");
     if (
       statedUnitPrice !== null &&
-      product?.mrp != null &&
-      Math.abs(statedUnitPrice - Number(product.mrp)) >= 0.01
+      product?.ptr != null &&
+      Math.abs(statedUnitPrice - Number(product.ptr)) >= 0.01
     )
-      warnings.push("Stated unit price differs from MRP");
+      warnings.push("Stated unit price differs from catalog PTR");
     return {
       product_mention: mention,
       candidate_ids: candidateIds,
@@ -249,6 +256,8 @@ export function normalizePob(
       free_quantity:
         parsedMention?.scheme_type === "free_goods" && !selected ? null : calculation.freeQuantity,
       unit_mrp_snapshot: product?.mrp == null ? null : Number(product.mrp),
+      unit_ptr_snapshot: product?.ptr == null ? null : Number(product.ptr),
+      ptr_line_value: ptrLineValue,
       discount_pct_snapshot:
         selected?.scheme_type === "discount_percent" ? Number(selected.discount_pct) : null,
       line_value: calculation.lineValue,
@@ -283,7 +292,13 @@ function addTotals(target: PobTotals, value: PobTotals) {
   target.booked_value =
     target.booked_value === null || value.booked_value === null
       ? null
-      : target.booked_value + value.booked_value;
+      : Math.round((target.booked_value + value.booked_value) * 100) / 100;
+}
+
+export function sumPobTotals(ids: Iterable<string>, totals: Map<string, PobTotals>): PobTotals {
+  const sum = { ...ZERO };
+  for (const id of ids) addTotals(sum, totals.get(id) ?? ZERO);
+  return sum;
 }
 
 export function rollUpByDirectReport(
@@ -308,7 +323,7 @@ export function rollUpByDirectReport(
     return [
       {
         profile_id: viewer.id,
-        label: "My POB",
+        label: viewer.full_name,
         role: "mr",
         ...{ ...(totals.get(viewer.id) ?? ZERO) },
       },
@@ -324,8 +339,7 @@ export function rollUpByDirectReport(
           hasChild = true;
         }
     }
-    const sum = { ...ZERO };
-    for (const id of subtree) addTotals(sum, totals.get(id) ?? ZERO);
+    const sum = sumPobTotals(subtree, totals);
     const labels: Record<string, string> = {
       asm: "ASM",
       rsm: "RSM",

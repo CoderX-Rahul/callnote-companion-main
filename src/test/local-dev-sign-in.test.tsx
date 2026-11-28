@@ -66,8 +66,18 @@ describe("local developer sign-in", () => {
     expect(screen.getByText("Google and Lovable sign-in only work on the Lovable-hosted app. Use developer sign-in locally.")).toBeInTheDocument();
   });
 
+  it.each(["10.122.158.89", "192.168.1.20", "172.16.0.45"])(
+    "shows developer sign-in on private LAN address %s",
+    async (host) => {
+      setHostname(host);
+      render(<SignIn />);
+      expect(await screen.findByRole("heading", { name: "Developer sign-in" })).toBeInTheDocument();
+    },
+  );
+
   it("does not render when DEV is false", async () => {
     vi.stubEnv("DEV", false);
+    setHostname("192.168.1.20");
     render(<SignIn />);
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Developer sign-in" })).not.toBeInTheDocument());
   });

@@ -167,16 +167,29 @@ describe("idempotent draft flow with a fake request store", () => {
         store,
         now: () => 50_000,
         getErrorKind: (error) => (error instanceof Error ? "provider_unavailable" : "unknown"),
+        getErrorCode: (error) =>
+          error instanceof Error && error.message === "fake model failure"
+            ? "ECONNRESET"
+            : undefined,
         createReport: async () => {
           modelCalls++;
           if (modelCalls === 1) throw new Error("fake model failure");
           store.reports.set(clientDraftId, "report-after-retry");
-          return { reportId: "report-after-retry" };
+          return { reportId: "report-after-retry", modelUsed: "fallback-model" };
         },
       });
     expect(await run()).toMatchObject({ status: "failed", kind: "provider_unavailable" });
-    expect(store.row?.status).toBe("failed");
+    expect(store.row).toMatchObject({
+      status: "failed",
+      error_code: "ECONNRESET",
+      model_used: null,
+    });
     expect(await run()).toMatchObject({ status: "done", reportId: "report-after-retry" });
+    expect(store.row).toMatchObject({
+      status: "done",
+      error_code: null,
+      model_used: "fallback-model",
+    });
     expect(modelCalls).toBe(2);
   });
 
@@ -215,7 +228,8 @@ function request(
 }
 
 class FakeStore implements DraftRequestStore {
-  row: ExistingDraftRequest | null = null;
+  row: (ExistingDraftRequest & { error_code?: string | null; model_used?: string | null }) | null =
+    null;
   reports = new Map<string, string>();
 
   async claim(_clientDraftId: string, sha: string) {
@@ -256,10 +270,18 @@ class FakeStore implements DraftRequestStore {
     leaseUpdatedAt: string,
     reportId: string,
     updatedAt: string,
+    modelUsed?: string,
   ) {
     if (!this.row || this.row.status !== "processing" || this.row.updated_at !== leaseUpdatedAt)
       return false;
-    this.row = { ...this.row, status: "done", report_id: reportId, updated_at: updatedAt };
+    this.row = {
+      ...this.row,
+      status: "done",
+      report_id: reportId,
+      updated_at: updatedAt,
+      error_code: null,
+      model_used: modelUsed ?? null,
+    };
     return true;
   }
 
@@ -268,9 +290,17 @@ class FakeStore implements DraftRequestStore {
     leaseUpdatedAt: string,
     _errorKind: string,
     updatedAt: string,
+    errorCode?: string,
   ) {
     if (this.row?.status === "processing" && this.row.updated_at === leaseUpdatedAt)
-      this.row = { ...this.row, status: "failed", report_id: null, updated_at: updatedAt };
+      this.row = {
+        ...this.row,
+        status: "failed",
+        report_id: null,
+        updated_at: updatedAt,
+        error_code: errorCode ?? null,
+        model_used: null,
+      };
   }
 
   async findReport(clientId: string) {

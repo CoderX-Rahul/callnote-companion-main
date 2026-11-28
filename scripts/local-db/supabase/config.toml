@@ -2,19 +2,29 @@ project_id = "fieldiq-local"
 
 [api]
 enabled = true
-port = 54321
+port = 56321
 schemas = ["public", "graphql_public"]
 extra_search_path = ["public", "extensions"]
 max_rows = 1000
 
 [db]
-port = 54322
-shadow_port = 54320
+port = 56322
+shadow_port = 56320
 major_version = 15
+
+[db.pooler]
+port = 56329
+
+[analytics]
+port = 56327
 
 [studio]
 enabled = true
-port = 54323
+port = 56323
+
+[local_smtp]
+enabled = true
+port = 56324
 
 [auth]
 enabled = true

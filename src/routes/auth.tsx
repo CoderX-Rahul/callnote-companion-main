@@ -20,6 +20,17 @@ export const Route = createFileRoute("/auth")({
   component: SignIn,
 });
 
+function isDevelopmentHost(hostname: string) {
+  if (hostname === "localhost" || hostname === "[::1]") return true;
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) return false;
+  const octets = hostname.split(".").map(Number);
+  if (octets.some((value) => value > 255)) return false;
+  const [first, second] = octets;
+  return first === 127 || first === 10 ||
+    (first === 172 && second! >= 16 && second! <= 31) ||
+    (first === 192 && second === 168);
+}
+
 export function SignIn() {
   const navigate = useNavigate();
   const verify = useServerFn(getMasterData);
@@ -30,7 +41,7 @@ export function SignIn() {
   const [password, setPassword] = useState("");
   const [isLocalDev, setIsLocalDev] = useState(false);
   useEffect(() => {
-    setIsLocalDev(import.meta.env.DEV && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"));
+    setIsLocalDev(import.meta.env.DEV && isDevelopmentHost(window.location.hostname));
   }, []);
   useEffect(() => {
     let active = true;

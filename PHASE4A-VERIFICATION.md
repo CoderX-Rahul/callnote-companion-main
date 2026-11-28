@@ -167,3 +167,43 @@ The new-report page feature-detects standard and WebKit-prefixed Web Speech API 
 - Added pure tests for transcript append spacing, empty segments, standard/prefixed feature detection, and unsupported environments.
 - After Part C: Vitest 14 files passed / 3 skipped; 207 tests passed / 4 skipped. `npx.cmd tsc --noEmit` passed. ESLint on the three changed TypeScript files passed with no findings.
 - Browser microphone testing has not been run; browser compatibility and the browser vendor's speech-service behavior remain unverified. No audio was captured and no AI/provider request was made for dictation.
+
+## FieldIQ AI Reliability V2
+
+### Design decisions
+
+- The model wrapper owns retry, timeout and fallback. Both providers share the original deadline, each attempt requires at least 10 seconds of budget, and SDK retries stay at zero. Fallback gets one attempt, so the maximum is six calls.
+- Fallback configuration enables a primary circuit breaker in each server process. Three consecutive retryable attempt failures in 60 seconds open it for 60 seconds, then one probe is allowed. Leaving fallback unset preserves the primary-only path.
+- Migration `0020_ai_draft_diagnostics` adds nullable `error_code` and `model_used` under the existing table grants and RLS. The existing lease-fenced failure, completion and reclaim updates carry the metadata. Previously inserted reports recovered without model metadata can leave it null.
+- Application timing logs include request-wide attempt number, model ID, duration, HTTP status when available, error kind and up to three recognized transport codes. The supplied connectivity diagnostic was kept as provided and can print redacted provider error detail, so verification used the loopback mock. The schema diagnostic uses the actual extraction schema with a fictional note and excludes Lovable endpoints.
+
+### Files
+
+- Model calls and lease metadata in `src/lib/ai.server.ts`, `src/lib/draft-idempotency.ts` and `src/lib/reports.functions.ts`.
+- Migration and registration in `drizzle/migrations/0020_ai_draft_diagnostics.sql` and `drizzle/migrations/meta/_journal.json`.
+- Tests in `src/test/ai-config.test.ts`, `src/test/draft-idempotency.test.ts`, `src/test/local-backend.test.ts` and `src/test/phase4a3-idempotent-drafts.integration.sql`.
+- Commands and tooling in `package.json`, `.env.local.example`, `scripts/dev/ai-connectivity-check.mjs` (supplied unchanged), `scripts/dev/ai-schema-check.mjs` and `scripts/dev/mock-ai-server.mjs`.
+- Documentation in `AGENTS.md` and `PHASE4A-VERIFICATION.md`.
+
+### Changed idempotency and migration assertions
+
+- The failed-claim unit assertion now checks the failed status, the recorded `ECONNRESET` code and null model. The successful retry adds an assertion for done status, a cleared code and the fallback model.
+- The SQL test adds assertions that both fields default to null, a failed and a completed request round-trip independent diagnostic values under two owner IDs, and each column has no browser privileges while granting service-role SELECT and UPDATE.
+- The local migration-order assertion now checks that `0019_pob_unknown_free_quantity` is followed by `0020_ai_draft_diagnostics` at the end of the journal.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| Baseline `npx.cmd vitest run` | 14 files passed, 4 skipped. 212 tests passed, 6 skipped. |
+| Final `npx.cmd vitest run` | 14 files passed, 4 skipped. 250 tests passed, 6 skipped. |
+| Baseline and final `npx.cmd tsc --noEmit` | Passed. PowerShell blocked the initial `npx.ps1` invocation, so verification used `npx.cmd`. |
+| ESLint on the nine changed or supplied JavaScript and TypeScript files | Prettier findings only, 704 in `reports.functions.ts` and 36 in the supplied connectivity script. The same lint command with just `prettier/prettier` disabled passed for all nine. |
+| `git diff --check` and `node --check scripts/dev/ai-connectivity-check.mjs` | Passed. |
+| Local mock extraction via `extractFromNote` | One-time 503 succeeded on primary. Persistent 503, connection reset and delayed response succeeded on fallback. |
+| `npm.cmd run ai:check -- --requests 3 --timeout 5000` | Loopback mock passed 3/3 requests with default DNS order and 3/3 with IPv4 first. |
+| `npm.cmd run ai:schema-check` | Both configured loopback models passed against the extraction schema. A separate reset check reported fallback failure and exited with status 1 as expected. |
+| `npm.cmd run db:local:migrate -- --dry-run` | Passed and listed migration `0020` last. |
+| Local migration apply, SQL integration and `npm.cmd run test:db` | All three commands were attempted. PostgreSQL refused the connection at `127.0.0.1:54322` and Docker had no running engine. The migration was not applied and the database assertions did not execute. |
+
+Live-provider calls, browser workflows, launching `dev:ipv4` and a production build were not run. No Lovable Cloud command was run.

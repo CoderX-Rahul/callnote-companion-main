@@ -41,6 +41,8 @@ export class AiResilienceError extends Error {
   constructor(
     public readonly kind: AiErrorKind,
     message: string,
+    public readonly errorCode?: string,
+    public readonly allowsFailover = false,
   ) {
     super(message);
     this.name = "AiResilienceError";
@@ -103,7 +105,38 @@ function headerValue(headers: unknown, name: string): string | undefined {
   return undefined;
 }
 
-export function classifyAiError(error: unknown, nowMs?: number): AiErrorClassification {
+const NETWORK_CODES = new Set([
+  "ETIMEDOUT",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EAI_AGAIN",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "ENOTFOUND",
+]);
+const TLS_CODE =
+  /^(?:CERT_|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER_CERT|DEPTH_ZERO_SELF_SIGNED_CERT|ERR_TLS_|ERR_SSL_)/;
+
+const TLS_DIAGNOSTIC_CODES = new Set([
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_SSL_WRONG_VERSION_NUMBER",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
+
+function errorChain(error: unknown) {
   const chain: Record<string, unknown>[] = [];
   const seen = new Set<unknown>();
   let current = error;
@@ -113,9 +146,32 @@ export function classifyAiError(error: unknown, nowMs?: number): AiErrorClassifi
     chain.push(item);
     current = item["cause"];
   }
-  const status = chain
-    .map((e) => Number(e["statusCode"] ?? e["status"]))
-    .find((n) => Number.isFinite(n) && n > 0);
+  return chain;
+}
+
+function httpStatus(chain: ReturnType<typeof errorChain>) {
+  for (const item of chain) {
+    const status = item["statusCode"] ?? item["status"];
+    if (typeof status !== "number" && typeof status !== "string") continue;
+    const value = Number(status);
+    if (Number.isInteger(value) && value >= 100 && value <= 599) return value;
+  }
+  return undefined;
+}
+
+function errorCodes(chain: ReturnType<typeof errorChain>) {
+  return chain.flatMap((item) => {
+    const code = item["code"];
+    // Allow only recognizable transport codes, never arbitrary provider strings.
+    if (typeof code === "string" && (NETWORK_CODES.has(code) || TLS_DIAGNOSTIC_CODES.has(code)))
+      return [code];
+    return [];
+  });
+}
+
+export function classifyAiError(error: unknown, nowMs?: number): AiErrorClassification {
+  const chain = errorChain(error);
+  const status = httpStatus(chain);
   const message = chain
     .map((e) => (typeof e["message"] === "string" ? (e["message"] as string) : ""))
     .join(" ")
@@ -136,17 +192,22 @@ export function classifyAiError(error: unknown, nowMs?: number): AiErrorClassifi
     if (Number.isFinite(seconds)) retryAfterMs = Math.max(0, seconds * 1_000);
     else if (Number.isFinite(date) && nowMs !== undefined) retryAfterMs = Math.max(0, date - nowMs);
   }
+  if (
+    chain.some((item) => typeof item["code"] === "string" && TLS_CODE.test(item["code"])) ||
+    /certificate|self.signed|unable.to.verify/.test(message)
+  )
+    return { kind: "auth_or_config", retryable: false };
   if (status === 429)
     return {
       kind: "rate_limited",
       retryable: true,
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
     };
-  if ([408, 500, 502, 503, 504].includes(status ?? -1))
+  if (status === 408 || (status !== undefined && status >= 500))
     return { kind: "provider_unavailable", retryable: true };
-  if ([400, 401, 403, 404, 422, 402].includes(status ?? -1))
+  if (status !== undefined && status >= 400 && status < 500)
     return {
-      kind: status === 400 || status === 422 ? "bad_request" : "auth_or_config",
+      kind: [401, 402, 403, 404].includes(status) ? "auth_or_config" : "bad_request",
       retryable: false,
     };
   if (
@@ -156,29 +217,47 @@ export function classifyAiError(error: unknown, nowMs?: number): AiErrorClassifi
   if (/timeout|timed out|aborterror|timeouterror/.test(`${name} ${message}`))
     return { kind: "timeout", retryable: true };
   if (
-    /fetch failed|network|econnreset|enotfound|socket|connection refused/.test(`${name} ${message}`)
+    errorCodes(chain).some((code) => NETWORK_CODES.has(code)) ||
+    /fetch failed|network|econnreset|enotfound|socket|connection refused|terminated|other side closed|premature close|cannot connect to api/.test(
+      `${name} ${message}`,
+    ) ||
+    chain.some((item) => item["isRetryable"] === true)
   )
     return { kind: "provider_unavailable", retryable: true };
   return { kind: "unknown", retryable: false };
 }
 
+type AiLimits = { timeoutMs: number; maxRetries: number; totalDeadlineMs: number };
+type RetryOptions = {
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  random?: () => number;
+  signal?: AbortSignal;
+  onAttempt?: (number: number) => void;
+  deadline?: number;
+  allowRetry?: () => boolean;
+};
+
+function safeAiError(error: unknown, now?: number) {
+  const { kind, retryable, retryAfterMs } = classifyAiError(error, now);
+  return new AiResilienceError(
+    kind,
+    safeAiMessage(kind, retryAfterMs),
+    errorCodes(errorChain(error)).at(-1),
+    retryable && ["timeout", "provider_unavailable", "rate_limited", "bad_output"].includes(kind),
+  );
+}
+
 export async function withAiRetry<T>(
   attempt: (signal: AbortSignal, attemptNumber: number) => Promise<T>,
-  limits: { timeoutMs: number; maxRetries: number; totalDeadlineMs: number },
-  options: {
-    sleep?: (ms: number) => Promise<void>;
-    now?: () => number;
-    random?: () => number;
-    signal?: AbortSignal;
-    onAttempt?: (number: number) => void;
-  } = {},
+  limits: AiLimits,
+  options: RetryOptions = {},
 ): Promise<T> {
   const now = options.now ?? Date.now;
   const sleep =
     options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const random = options.random ?? Math.random;
-  const started = now();
-  const deadline = started + limits.totalDeadlineMs;
+  const deadline = options.deadline ?? now() + limits.totalDeadlineMs;
   let unparsableOutputRetries = 0;
   for (let number = 1; ; number++) {
     if (options.signal?.aborted)
@@ -194,12 +273,20 @@ export async function withAiRetry<T>(
     );
     const onCallerAbort = () => controller.abort(options.signal?.reason);
     options.signal?.addEventListener("abort", onCallerAbort, { once: true });
-    options.onAttempt?.(number);
+    const aborted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+        once: true,
+      });
+    });
     try {
-      return await attempt(controller.signal, number);
+      options.onAttempt?.(number);
+      const result = await Promise.race([aborted, attempt(controller.signal, number)]);
+      if (now() >= deadline) throw new AiResilienceError("timeout", safeAiMessage("timeout"));
+      return result;
     } catch (error) {
       if (options.signal?.aborted)
         throw new AiResilienceError("unknown", "The request was cancelled.");
+      if (error instanceof AiResilienceError) throw error;
       const classification = classifyAiError(error, now());
       const retriesUsed = number - 1;
       const badOutputRetryExhausted =
@@ -207,10 +294,10 @@ export async function withAiRetry<T>(
       if (
         !classification.retryable ||
         retriesUsed >= limits.maxRetries ||
-        badOutputRetryExhausted
+        badOutputRetryExhausted ||
+        options.allowRetry?.() === false
       ) {
-        const kind = classification.kind;
-        throw new AiResilienceError(kind, safeAiMessage(kind, classification.retryAfterMs));
+        throw safeAiError(error, now());
       }
       if (classification.kind === "bad_output") unparsableOutputRetries++;
       const remainingAfter = deadline - now();
@@ -221,15 +308,105 @@ export async function withAiRetry<T>(
         classification.retryAfterMs !== undefined &&
         (delay > RETRY_CAP_MS || delay + AI_MIN_REMAINING_MS > remainingAfter)
       ) {
-        throw new AiResilienceError("rate_limited", safeAiMessage("rate_limited", delay));
+        throw safeAiError(error, now());
       }
       if (remainingAfter - delay < AI_MIN_REMAINING_MS)
-        throw new AiResilienceError("timeout", safeAiMessage("timeout"));
+        throw new AiResilienceError(
+          "timeout",
+          safeAiMessage("timeout"),
+          errorCodes(errorChain(error)).at(-1),
+        );
       await sleep(delay);
     } finally {
       clearTimeout(timer);
       options.signal?.removeEventListener("abort", onCallerAbort);
     }
+  }
+}
+
+const BREAKER_WINDOW_MS = 60_000;
+
+/** A clock-driven circuit for one primary model in a single server instance. */
+export function createAiCircuitBreaker(now: () => number = Date.now) {
+  let failures: number[] = [];
+  let openUntil: number | undefined;
+  let probing = false;
+  let generation = 0;
+
+  return {
+    canRetry: () => openUntil === undefined,
+    startAttempt() {
+      const probe = openUntil !== undefined;
+      if (probe && (probing || now() < openUntil!)) return undefined;
+      if (probe) probing = true;
+      const lease = generation;
+      return (retryableFailure: boolean | undefined) => {
+        if (lease !== generation) return;
+        probing = false;
+        if (retryableFailure === undefined) return;
+        if (!retryableFailure) {
+          failures = [];
+          openUntil = undefined;
+          return;
+        }
+        const time = now();
+        failures = failures.filter((failure) => time - failure <= BREAKER_WINDOW_MS);
+        failures.push(time);
+        if (probe || failures.length >= 3) {
+          openUntil = time + BREAKER_WINDOW_MS;
+          generation++;
+        }
+      };
+    },
+  };
+}
+
+export async function withAiFailover<T>(
+  primary: (signal: AbortSignal, attempt: number) => Promise<T>,
+  fallback: typeof primary | undefined,
+  limits: AiLimits,
+  options: RetryOptions & { breaker?: ReturnType<typeof createAiCircuitBreaker> } = {},
+): Promise<T> {
+  const deadline = options.deadline ?? (options.now ?? Date.now)() + limits.totalDeadlineMs;
+  const breaker = options.breaker;
+  let attempts = 0;
+  try {
+    return await withAiRetry(
+      async (signal) => {
+        const finish = breaker?.startAttempt();
+        if (breaker && !finish)
+          throw new AiResilienceError(
+            "provider_unavailable",
+            safeAiMessage("provider_unavailable"),
+            undefined,
+            true,
+          );
+        const onAbort = () =>
+          finish?.(options.signal?.aborted ? undefined : classifyAiError(signal.reason).retryable);
+        signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          const result = await primary(signal, ++attempts);
+          if (!signal.aborted) finish?.(false);
+          return result;
+        } catch (error) {
+          if (!signal.aborted) finish?.(classifyAiError(error).retryable);
+          throw error;
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+        }
+      },
+      limits,
+      { ...options, deadline, ...(breaker ? { allowRetry: breaker.canRetry } : {}) },
+    );
+  } catch (error) {
+    if (!fallback || !(error instanceof AiResilienceError) || !error.allowsFailover) throw error;
+    if (deadline - (options.now ?? Date.now)() < AI_MIN_REMAINING_MS)
+      throw new AiResilienceError("timeout", safeAiMessage("timeout"), error.errorCode);
+    return withAiRetry(
+      (signal) => fallback(signal, ++attempts),
+      { ...limits, maxRetries: 0 },
+      { ...options, deadline },
+    );
   }
 }
 
@@ -253,6 +430,9 @@ export type AiConfigEnvironment = {
   AI_BASE_URL?: string;
   AI_API_KEY?: string;
   AI_MODEL?: string;
+  AI_FALLBACK_MODEL?: string;
+  AI_FALLBACK_BASE_URL?: string;
+  AI_FALLBACK_API_KEY?: string;
   AI_REASONING?: string;
   AI_TIMEOUT_MS?: string;
   AI_MAX_RETRIES?: string;
@@ -344,26 +524,55 @@ function lovableProviderOptions() {
   };
 }
 
+export function buildAiProviderOptions(
+  model: string,
+  baseURL: string,
+  env: Pick<AiConfigEnvironment, "AI_REASONING" | "AI_REASONING_EFFORT">,
+  gateway = false,
+) {
+  if (gateway) return lovableProviderOptions();
+  const reasoning = env.AI_REASONING === "true";
+  const isGemini = /generativelanguage\.googleapis\.com/i.test(baseURL);
+  const supportsNone = isGemini
+    ? /(?:^|\/)gemini-2\.5-flash(?:[-_]|$)/i.test(model)
+    : /(?:^|\/)gpt-5\.[1-9]\d*(?:-chat-latest|-\d{4}-\d{2}-\d{2})?$/i.test(model);
+  const effort = env.AI_REASONING_EFFORT?.trim();
+  if (effort && (effort !== "none" || supportsNone)) {
+    return {
+      openai: {
+        ...(reasoning ? { forceReasoning: true } : {}),
+        reasoningEffort: effort,
+        store: false,
+      },
+    };
+  }
+  if (isGemini)
+    return !reasoning && supportsNone
+      ? { openai: { reasoningEffort: "none" as const } }
+      : undefined;
+  return reasoning ? lovableProviderOptions() : { openai: { store: false } };
+}
+
 /** Resolve the existing Lovable gateway or an explicit OpenAI-compatible provider. */
 export function resolveAiConfig(env: AiConfigEnvironment) {
   const limits = readLimits(env);
   const overrideKey = env.AI_API_KEY?.trim();
   if (!overrideKey) {
-    if (!env.LOVABLE_API_KEY) throw new Error("AI is not configured.");
+    if (!env.LOVABLE_API_KEY)
+      throw new AiResilienceError("auth_or_config", "AI is not configured.");
     return {
       baseURL: GATEWAY,
       model: MODEL,
       apiKey: env.LOVABLE_API_KEY,
       useChatCompletions: false,
       headers: { "Lovable-API-Key": env.LOVABLE_API_KEY, "X-Lovable-AIG-SDK": "vercel-ai-sdk" },
-      providerOptions: lovableProviderOptions(),
+      providerOptions: buildAiProviderOptions(MODEL, GATEWAY, env, true),
       limits,
     };
   }
 
   const model = env.AI_MODEL?.trim();
-  if (!model) throw new Error("AI is not configured.");
-  const reasoning = env.AI_REASONING === "true";
+  if (!model) throw new AiResilienceError("auth_or_config", "AI is not configured.");
   const baseURL = env.AI_BASE_URL?.trim() || "https://api.openai.com/v1";
   const isGemini = /generativelanguage\.googleapis\.com/i.test(baseURL);
   return {
@@ -375,25 +584,26 @@ export function resolveAiConfig(env: AiConfigEnvironment) {
     ),
     ...(isGemini ? { fetch: geminiFetch } : {}),
     headers: undefined,
-    providerOptions: isGemini
-      ? reasoning
-        ? undefined
-        : { openai: { reasoningEffort: "none" as const } }
-      : reasoning
-        ? lovableProviderOptions()
-        : { openai: { store: false } },
-    ...(env.AI_REASONING_EFFORT?.trim()
-      ? {
-          providerOptions: {
-            openai: {
-              ...(reasoning ? { forceReasoning: true } : {}),
-              reasoningEffort: env.AI_REASONING_EFFORT.trim(),
-              store: false,
-            },
-          },
-        }
-      : {}),
+    providerOptions: buildAiProviderOptions(model, baseURL, env),
     limits,
+  };
+}
+
+type AiConfig = ReturnType<typeof resolveAiConfig>;
+
+export function resolveAiFallback(env: AiConfigEnvironment, primary: AiConfig) {
+  const model = env.AI_FALLBACK_MODEL?.trim();
+  const baseURL = env.AI_FALLBACK_BASE_URL?.trim();
+  const apiKey = env.AI_FALLBACK_API_KEY?.trim();
+  if (!model && !baseURL && !apiKey) return undefined;
+  if (!model || Boolean(baseURL) !== Boolean(apiKey))
+    throw new AiResilienceError("auth_or_config", safeAiMessage("auth_or_config"));
+  if (baseURL && apiKey)
+    return resolveAiConfig({ ...env, AI_MODEL: model, AI_BASE_URL: baseURL, AI_API_KEY: apiKey });
+  return {
+    ...primary,
+    model,
+    providerOptions: buildAiProviderOptions(model, primary.baseURL, env, !!primary.headers),
   };
 }
 
@@ -451,21 +661,72 @@ type Master = {
   products: { id: string; name: string }[];
 };
 
-export async function extractFromNote(
-  note: string,
-  master: Master,
-  today: string,
-  originalNote = note,
-  deadlineStartedAt = Date.now(),
-): Promise<Extraction> {
-  const requestStarted = Date.now();
-  const config = resolveAiConfig(process.env);
+const primaryBreaker = createAiCircuitBreaker();
+
+export function createExtractionAttempt(config: AiConfig, instructions: string, prompt: string) {
   const provider = createOpenAI({
     baseURL: config.baseURL,
     apiKey: config.apiKey,
     ...(config.headers ? { headers: config.headers } : {}),
     ...("fetch" in config && config.fetch ? { fetch: config.fetch } : {}),
   });
+  const model = config.useChatCompletions
+    ? provider.chat(config.model)
+    : provider.responses(config.model);
+  return async (signal: AbortSignal, attempt: number) => {
+    const started = Date.now();
+    const diagnostics = {
+      attempt,
+      model:
+        /^[a-zA-Z0-9._:/-]{1,160}$/.test(config.model) && !config.model.includes(config.apiKey)
+          ? config.model
+          : undefined,
+    };
+    try {
+      const result = await generateText({
+        model,
+        instructions,
+        messages: [{ role: "user", content: prompt }],
+        output: Output.object({ schema: extractionSchema }),
+        ...(config.providerOptions ? { providerOptions: config.providerOptions } : {}),
+        abortSignal: signal,
+        maxRetries: AI_SDK_MAX_RETRIES,
+      });
+      if (result.finishReason === "content-filter")
+        throw new Error("Content filter blocked output");
+      const extraction = result.output;
+      logTiming("model-attempt", {
+        ...diagnostics,
+        durationMs: Date.now() - started,
+        statusClass: "success",
+      });
+      return { extraction, modelUsed: config.model };
+    } catch (error) {
+      const reportError = signal.aborted ? signal.reason : error;
+      const chain = errorChain(reportError);
+      logTiming("model-attempt", {
+        ...diagnostics,
+        durationMs: Date.now() - started,
+        status: httpStatus(chain),
+        errorCodes: errorCodes(chain).slice(0, 3).join(",") || undefined,
+        kind: classifyAiError(reportError).kind,
+      });
+      throw reportError;
+    }
+  };
+}
+
+export async function extractFromNote(
+  note: string,
+  master: Master,
+  today: string,
+  originalNote = note,
+  deadlineStartedAt = Date.now(),
+  onModelUsed?: (model: string) => void,
+): Promise<Extraction> {
+  const requestStarted = Date.now();
+  const config = resolveAiConfig(process.env);
+  const fallback = resolveAiFallback(process.env, config);
 
   const promptMaster = prefilterMaster(note, master);
   const promptBuildStarted = Date.now();
@@ -513,54 +774,18 @@ ${productList}`;
   });
 
   try {
-    const result = await withAiRetry(
-      async (signal, attemptNumber) => {
-        const attemptStarted = Date.now();
-        try {
-          const result = await generateText({
-            model: config.useChatCompletions
-              ? provider.chat(config.model)
-              : provider.responses(config.model),
-            instructions,
-            messages: [{ role: "user", content: prompt }],
-            output: Output.object({ schema: extractionSchema }),
-            ...(config.providerOptions ? { providerOptions: config.providerOptions } : {}),
-            abortSignal: signal,
-            maxRetries: AI_SDK_MAX_RETRIES, // Keep this wrapper as the only retry layer.
-          });
-          logTiming("model-attempt", {
-            attempt: attemptNumber,
-            durationMs: Date.now() - attemptStarted,
-            statusClass: "success",
-          });
-          return result.output as Extraction;
-        } catch (error) {
-          const classification = classifyAiError(error, Date.now());
-          const statusCode =
-            error && typeof error === "object"
-              ? Number(
-                  (error as { statusCode?: unknown; status?: unknown }).statusCode ??
-                    (error as { status?: unknown }).status,
-                )
-              : NaN;
-          logTiming("model-attempt", {
-            attempt: attemptNumber,
-            durationMs: Date.now() - attemptStarted,
-            statusClass: Number.isFinite(statusCode)
-              ? `${Math.floor(statusCode / 100)}xx`
-              : undefined,
-            kind: classification.kind,
-          });
-          throw error;
-        }
-      },
+    const result = await withAiFailover(
+      createExtractionAttempt(config, instructions, prompt),
+      fallback && createExtractionAttempt(fallback, instructions, prompt),
+      config.limits,
       {
-        ...config.limits,
-        totalDeadlineMs: config.limits.totalDeadlineMs - (Date.now() - deadlineStartedAt),
+        deadline: deadlineStartedAt + config.limits.totalDeadlineMs,
+        ...(fallback ? { breaker: primaryBreaker } : {}),
       },
     );
     const validationStarted = Date.now();
-    const validated = extractionSchema.parse(result);
+    const validated = extractionSchema.parse(result.extraction);
+    onModelUsed?.(result.modelUsed);
     logTiming("validation-normalization", { durationMs: Date.now() - validationStarted });
     logTiming("extraction-complete", { durationMs: Date.now() - requestStarted });
     return validated;
@@ -570,11 +795,7 @@ ${productList}`;
       result: "failure",
     });
     if (e instanceof AiResilienceError) throw e;
-    const classification = classifyAiError(e, Date.now());
-    throw new AiResilienceError(
-      classification.kind,
-      safeAiMessage(classification.kind, classification.retryAfterMs),
-    );
+    throw safeAiError(e, Date.now());
   }
 }
 

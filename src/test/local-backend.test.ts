@@ -11,7 +11,7 @@ describe("local backend setup helpers", () => {
     const journal = JSON.parse(readFileSync("drizzle/migrations/meta/_journal.json", "utf8"));
     const order = migrationOrder(journal);
     expect(order[0]).toBe("0000_migration");
-    expect(order.at(-1)).toBe("0019_pob_unknown_free_quantity");
+    expect(order.slice(-2)).toEqual(["0020_ai_draft_diagnostics", "0021_pob_ptr"]);
     expect(order).toHaveLength(journal.entries.length);
   });
 

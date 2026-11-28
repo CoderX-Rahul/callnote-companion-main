@@ -7,13 +7,14 @@ interface PobQuery<T> extends PromiseLike<Result<T>> {
   order(column: string): PobQuery<T>;
   eq(column: string, value: string): PobQuery<T>;
   in(column: string, values: string[]): PobQuery<T>;
+  range(from: number, to: number): PobQuery<T>;
 }
 type PobDb = {
   from(table: "products"): PobQuery<(ProductForPob & { category: string | null })[]>;
   from(table: "product_schemes"): PobQuery<ProductScheme[]>;
   from(table: "mr_profiles"): PobQuery<HierarchyRow[]>;
   rpc(
-    name: "pob_monthly_totals",
+    name: "pob_monthly_ptr_totals",
     args: Record<string, unknown>,
   ): PromiseLike<
     Result<
@@ -48,7 +49,7 @@ export function pobReportUpdate(query: unknown, values: Record<string, unknown>)
 export async function loadPobCatalog(client: unknown) {
   const extended = pobDb(client);
   const [products, schemes] = await Promise.all([
-    extended.from("products").select("id,name,category,mrp").order("name"),
+    extended.from("products").select("id,name,category,mrp,ptr").order("name"),
     extended
       .from("product_schemes")
       .select(
@@ -66,14 +67,27 @@ export async function loadPobHierarchy(
   organizationId: string,
   profileIds?: string[],
 ) {
-  let query = pobDb(client)
-    .from("mr_profiles")
-    .select("id,reports_to,role,full_name,employee_code")
-    .eq("organization_id", organizationId);
-  if (profileIds) query = query.in("id", profileIds);
-  const { data, error } = await query;
-  if (error) throw error;
-  return data ?? [];
+  const baseQuery = () =>
+    pobDb(client)
+      .from("mr_profiles")
+      .select("id,reports_to,role,full_name,employee_code")
+      .eq("organization_id", organizationId)
+      .order("id");
+  if (profileIds) {
+    if (!profileIds.length) return [];
+    const { data, error } = await baseQuery().in("id", profileIds);
+    if (error) throw error;
+    return data ?? [];
+  }
+
+  const rows: HierarchyRow[] = [];
+  const pageSize = 500;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await baseQuery().range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    rows.push(...(data ?? []));
+    if (!data || data.length < pageSize) return rows;
+  }
 }
 
 export async function fetchPobTotals(
@@ -83,7 +97,7 @@ export async function fetchPobTotals(
   from: string,
   to: string,
 ) {
-  const { data, error } = await pobDb(client).rpc("pob_monthly_totals", {
+  const { data, error } = await pobDb(client).rpc("pob_monthly_ptr_totals", {
     p_organization_id: organizationId,
     p_profile_ids: profileIds,
     p_from: from,

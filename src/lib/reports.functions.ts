@@ -1,6 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { requireMrProfile, scoped, scopedOwn, softDeleteReportQuery } from "./mr-auth";
+import { computeSubtreeIds, requireMrProfile, scoped, scopedOwn, softDeleteReportQuery, type ScopedMrProfile } from "./mr-auth";
 import { EDITABLE_FIELDS, addDays, combineDateTime, dateFromCallDatetime, filterKnownIds, missingRequired, safeDate, todayIST } from "./report-rules";
 import { toExportCsv } from "./report-export";
 import { normalizePharmaNote } from "./pharma-glossary";
@@ -8,7 +8,7 @@ import { unresolvedQuestions } from "./doctor-search";
 import { intelligenceSchema, normalizeIntelligence, readIntelligence, validateIntelligence } from "./report-intelligence";
 import { effectivenessSchema, normalizeEffectiveness, readEffectiveness, validateEffectiveness } from "./report-effectiveness";
 import { runIdempotentDraft, sha256Note, type DraftRequestStore, type ExistingDraftRequest } from "./draft-idempotency";
-import { EXTRACTION_SCHEMA_VERSION, normalizePob, pobSchema, readPob, restoreAiStatedPrices, rollUpByDirectReport } from "./pob";
+import { EXTRACTION_SCHEMA_VERSION, normalizePob, pobSchema, readPob, restoreAiStatedPrices, rollUpByDirectReport, sumPobTotals } from "./pob";
 import { fetchPobTotals, loadPobCatalog, loadPobHierarchy, pobReportUpdate } from "./pob-db";
 
 // Every privileged query runs through the service-role client, so each one applies
@@ -91,6 +91,8 @@ function createDraftRequestStore(client: Db, profileId: string): DraftRequestSto
           status: "processing",
           report_id: null,
           error_kind: null,
+          error_code: null,
+          model_used: null,
           updated_at: updatedAt,
         })
         .eq("mr_profile_id", profileId)
@@ -102,12 +104,14 @@ function createDraftRequestStore(client: Db, profileId: string): DraftRequestSto
       if (error) throw error;
       return data;
     },
-    async complete(clientDraftId, leaseUpdatedAt, reportId, updatedAt) {
+    async complete(clientDraftId, leaseUpdatedAt, reportId, updatedAt, modelUsed) {
       const { data, error } = await requestTable()
         .update({
           status: "done",
           report_id: reportId,
           error_kind: null,
+          error_code: null,
+          model_used: modelUsed ?? null,
           updated_at: updatedAt,
         })
         .eq("mr_profile_id", profileId)
@@ -119,12 +123,14 @@ function createDraftRequestStore(client: Db, profileId: string): DraftRequestSto
       if (error) throw error;
       return !!data;
     },
-    async fail(clientDraftId, leaseUpdatedAt, errorKind, updatedAt) {
+    async fail(clientDraftId, leaseUpdatedAt, errorKind, updatedAt, errorCode) {
       const { error } = await requestTable()
         .update({
           status: "failed",
           report_id: null,
           error_kind: errorKind,
+          error_code: errorCode ?? null,
+          model_used: null,
           updated_at: updatedAt,
         })
         .eq("mr_profile_id", profileId)
@@ -158,16 +164,33 @@ async function loadMaster() {
 
 export const getMasterData = createServerFn({ method: "GET" }).middleware([requireMrProfile]).handler(async () => loadMaster());
 
+const PAGE_SIZE = 50;
+const pageInput = z.number().int().nonnegative().max(Math.floor(2_147_483_647 / PAGE_SIZE) - 1).default(0);
+
+function reportPage<T>(rows: T[]) {
+  return { rows: rows.slice(0, PAGE_SIZE), hasNext: rows.length > PAGE_SIZE };
+}
+
 export const getDashboard = createServerFn({ method: "GET" }).middleware([requireMrProfile]).handler(async ({ context }) => {
   const s = await db();
-  const { data, error } = await scoped(
-    s.from("call_reports").select("id,mr_profile_id,status,follow_up_due,follow_up_done,follow_up_action,doctor_name,created_at"),
-    context.profile,
-  );
-  if (error) throw error;
   const today = todayIST();
   const in7 = addDays(today, 7) ?? today;
   const p = context.profile;
+  const countReports = () => scoped(s.from("call_reports").select("id", { count: "exact", head: true }), p);
+  const countOpenFollowUps = () => countReports().eq("status", "approved").eq("follow_up_done", false);
+  const [drafts, approved, due, overdue, recent] = await Promise.all([
+    countReports().eq("status", "draft"),
+    countReports().eq("status", "approved"),
+    countOpenFollowUps().lte("follow_up_due", in7),
+    countOpenFollowUps().lt("follow_up_due", today),
+    scopedOwn(
+      s.from("call_reports").select("id,status,follow_up_due,follow_up_done,follow_up_action,doctor_name,created_at"),
+      p,
+    ).eq("status", "draft").order("created_at", { ascending: false }).order("id").limit(3),
+  ]);
+  for (const result of [drafts, approved, due, overdue, recent]) {
+    if (result.error) throw result.error;
+  }
   let teamSize: number;
   if (p.reportScope.kind === "profiles") {
     teamSize = Math.max(0, p.reportScope.profileIds.length - 1);
@@ -191,74 +214,76 @@ export const getDashboard = createServerFn({ method: "GET" }).middleware([requir
         ? "Own reports"
         : `Team: ${teamSize} reps`,
     },
-    total: data.length,
-    drafts: data.filter((r) => r.status === "draft").length,
-    approved: data.filter((r) => r.status === "approved").length,
-    followUpsDue: data.filter(
-      (r) => r.status === "approved" && !r.follow_up_done && r.follow_up_due && r.follow_up_due <= in7,
-    ).length,
-    overdue: data.filter((r) => r.status === "approved" && !r.follow_up_done && r.follow_up_due && r.follow_up_due < today)
-      .length,
-    recentDrafts: data
-      .filter((r) => r.status === "draft" && r.mr_profile_id === p.id)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))
-      .slice(0, 3)
-      .map(({ mr_profile_id: _ownerId, ...row }) => row),
+    total: (drafts.count ?? 0) + (approved.count ?? 0),
+    drafts: drafts.count ?? 0,
+    approved: approved.count ?? 0,
+    followUpsDue: due.count ?? 0,
+    overdue: overdue.count ?? 0,
+    recentDrafts: recent.data ?? [],
   };
 });
 
-const monthInput = z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).refine((value) => Number(value.slice(0, 4)) >= 1900) });
+async function reportHierarchy(client: Db, profile: ScopedMrProfile) {
+  const ids = profile.reportScope.kind === "profiles" ? profile.reportScope.profileIds : undefined;
+  return loadPobHierarchy(client, profile.organization_id, ids);
+}
+
+function selectedTeamIds(team: string, hierarchy: Awaited<ReturnType<typeof reportHierarchy>>) {
+  const ids = computeSubtreeIds(team, hierarchy);
+  if (!ids.length) throw new Error("Team not found");
+  return ids;
+}
+
+const monthInput = z.object({
+  month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).refine((value) => Number(value.slice(0, 4)) >= 1900),
+  team: z.string().uuid().optional(),
+});
 export const getPobSummary = createServerFn({ method: "GET" }).middleware([requireMrProfile])
-  .inputValidator((input: { month: string }) => monthInput.parse(input))
+  .inputValidator((input: z.input<typeof monthInput>) => monthInput.parse(input))
   .handler(async ({ data, context }) => {
     const [year, month] = data.month.split("-").map(Number);
     const from = `${data.month}-01`;
     const to = new Date(Date.UTC(year!, month!, 0)).toISOString().slice(0, 10);
     const s = await db();
-    const { error: scopedReadError } = await scoped(
-      s.from("call_reports").select("id"), context.profile,
-    ).limit(1);
-    if (scopedReadError) throw scopedReadError;
-    const profileIds = context.profile.reportScope.kind === "profiles" ? context.profile.reportScope.profileIds : undefined;
-    const hierarchy = await loadPobHierarchy(s, context.profile.organization_id, profileIds);
-    const permitted = profileIds ?? hierarchy.map((row) => row.id);
-    const totals = await fetchPobTotals(s, context.profile.organization_id, permitted, from, to);
-    const total = { approved_calls: 0, booked_calls: 0, booked_lines: 0, booked_value: 0 as number | null };
-    for (const id of permitted) {
-      const row = totals.get(id);
-      if (!row) continue;
-      total.approved_calls += row.approved_calls;
-      total.booked_calls += row.booked_calls;
-      total.booked_lines += row.booked_lines;
-      total.booked_value = total.booked_value === null || row.booked_value === null ? null : total.booked_value + row.booked_value;
-    }
-    const viewer = hierarchy.find((row) => row.id === context.profile.id) ?? {
-      id: context.profile.id, reports_to: null, role: context.profile.role,
-      full_name: context.profile.full_name, employee_code: context.profile.employee_code,
+    const profile = context.profile;
+    const hierarchy = await reportHierarchy(s, profile);
+    const ids = data.team ? selectedTeamIds(data.team, hierarchy) : hierarchy.map((row) => row.id);
+    const branch = new Set(ids);
+    const branchRows = hierarchy.filter((row) => branch.has(row.id));
+    const totals = await fetchPobTotals(s, profile.organization_id, ids, from, to);
+    const viewer = hierarchy.find((row) => row.id === (data.team ?? profile.id));
+    return {
+      total: sumPobTotals(ids, totals),
+      breakdown: viewer ? rollUpByDirectReport(viewer, branchRows, totals) : [],
+      hierarchy,
+      viewerId: profile.id,
+      from,
+      to,
     };
-    const breakdown = rollUpByDirectReport(viewer, hierarchy, totals);
-    return { month: data.month, total, breakdown, role: context.profile.role };
   });
 
 const listInput = z.object({
+  page: pageInput,
   q: z.string().optional(),
   status: z.enum(["all", "draft", "approved"]).optional(),
   doctorId: z.string().optional(),
+  team: z.string().uuid().optional(),
   from: z.string().optional(),
   to: z.string().optional(),
 });
 
 export const listReports = createServerFn({ method: "GET" }).middleware([requireMrProfile])
-  .inputValidator((i: z.infer<typeof listInput>) => listInput.parse(i))
+  .inputValidator((i: z.input<typeof listInput>) => listInput.parse(i))
   .handler(async ({ data, context }) => {
     const s = await db();
     let q = scoped(
       s.from("call_reports")
         .select("id,status,call_datetime,call_date_only,doctor_name,doctor_id,product_names,purpose,rep_name,mr_profile_id,created_at")
         .order("created_at", { ascending: false })
-        .limit(200),
+        .order("id"),
       context.profile,
     );
+    if (data.team) q = q.in("mr_profile_id", selectedTeamIds(data.team, await reportHierarchy(s, context.profile)));
     if (data.status && data.status !== "all") q = q.eq("status", data.status);
     if (data.doctorId) q = q.eq("doctor_id", data.doctorId);
     if (data.from && safeDate(data.from)) q = q.or(`call_date_only.gte.${data.from},and(call_date_only.is.null,call_datetime.gte.${data.from}T00:00:00+05:30)`);
@@ -267,9 +292,10 @@ export const listReports = createServerFn({ method: "GET" }).middleware([require
       const t = data.q.trim().replace(/[%,()]/g, "");
       q = q.or(`doctor_name.ilike.%${t}%,purpose.ilike.%${t}%,original_note.ilike.%${t}%`);
     }
-    const { data: rows, error } = await q;
+    const offset = data.page * PAGE_SIZE;
+    const { data: rows, error } = await q.range(offset, offset + PAGE_SIZE);
     if (error) throw error;
-    return rows.map(({ mr_profile_id, ...row }) => ({ ...row, is_owner: mr_profile_id === context.profile.id }));
+    return reportPage(rows.map(({ mr_profile_id, ...row }) => ({ ...row, is_owner: mr_profile_id === context.profile.id })));
   });
 
 export const getReport = createServerFn({ method: "GET" }).middleware([requireMrProfile])
@@ -285,7 +311,7 @@ export const getReport = createServerFn({ method: "GET" }).middleware([requireMr
 
 export const createDraftFromNote = createServerFn({ method: "POST" })
   .middleware([requireMrProfile])
-  .inputValidator((i: { note: string; clientDraftId: string }) =>
+  .inputValidator((i: { note: string; clientDraftId: string; expectedUserId?: string }) =>
     z
       .object({
         note: z
@@ -293,10 +319,14 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
           .max(5000, "Notes must be 5,000 characters or fewer.")
           .refine((note) => note.trim().length >= 10, "Please enter at least 10 characters."),
         clientDraftId: z.string().uuid(),
+        expectedUserId: z.string().uuid().optional(),
       })
       .parse(i),
   )
   .handler(async ({ data, context }) => {
+    if (data.expectedUserId && data.expectedUserId !== context.userId) {
+      return { status: "error" as const, error: { kind: "account_changed", message: "Sign back into this draft's account before syncing." } };
+    }
     const requestStarted = Date.now();
     try {
       const { logAiTiming, resolveAiLimits, classifyAiError, AiResilienceError } =
@@ -311,6 +341,7 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
         staleAfterMs: limits.totalDeadlineMs + 30_000,
         store,
         now: Date.now,
+        getErrorCode: (error) => error instanceof AiResilienceError ? error.errorCode : undefined,
         getErrorKind: (error) =>
           error instanceof AiResilienceError ? error.kind : classifyAiError(error).kind,
         getErrorMessage: (error, kind) => {
@@ -345,12 +376,16 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
             noteLength: data.note.length,
           });
           const { extractFromNote } = await import("./ai.server");
+          let modelUsed: string | undefined;
           const x = await extractFromNote(
             normalized.normalized,
             master,
             today,
             data.note,
             requestStarted,
+            (model) => {
+              modelUsed = model;
+            },
           );
 
           const docIds = new Set(master.doctors.map((d) => d.id));
@@ -456,7 +491,7 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
             throw insert.error;
           }
           if (!insert.data) throw new Error("Draft report insert returned no row.");
-          return { reportId: insert.data.id };
+          return { reportId: insert.data.id, ...(modelUsed ? { modelUsed } : {}) };
         },
       });
       logAiTiming("request-complete", {
@@ -622,19 +657,26 @@ export const deleteDraft = createServerFn({ method: "POST" }).middleware([requir
     return { ok: true };
   });
 
-export const listFollowUps = createServerFn({ method: "GET" }).middleware([requireMrProfile]).handler(async ({ context }) => {
-  const s = await db();
-  const { data, error } = await scoped(
-    s.from("call_reports")
-      .select("id,doctor_name,follow_up_action,follow_up_due,follow_up_done,product_names,rep_name,mr_profile_id")
-      .eq("status", "approved")
-      .not("follow_up_action", "is", null)
-      .order("follow_up_due", { ascending: true, nullsFirst: false }),
-    context.profile,
-  );
-  if (error) throw error;
-  return data.map(({ mr_profile_id, ...row }) => ({ ...row, is_owner: mr_profile_id === context.profile.id }));
-});
+const followUpInput = z.object({ page: pageInput, done: z.boolean() });
+export const listFollowUps = createServerFn({ method: "GET" }).middleware([requireMrProfile])
+  .inputValidator((input: z.input<typeof followUpInput>) => followUpInput.parse(input))
+  .handler(async ({ data: input, context }) => {
+    const s = await db();
+    const offset = input.page * PAGE_SIZE;
+    const { data, error } = await scoped(
+      s.from("call_reports")
+        .select("id,doctor_name,follow_up_action,follow_up_due,follow_up_done,product_names,rep_name,mr_profile_id")
+        .eq("status", "approved")
+        .eq("follow_up_done", input.done)
+        .not("follow_up_action", "is", null)
+        .order("follow_up_due", { ascending: true, nullsFirst: false })
+        .order("id")
+        .range(offset, offset + PAGE_SIZE),
+      context.profile,
+    );
+    if (error) throw error;
+    return reportPage(data.map(({ mr_profile_id, ...row }) => ({ ...row, is_owner: mr_profile_id === context.profile.id })));
+  });
 
 export const setFollowUpDone = createServerFn({ method: "POST" }).middleware([requireMrProfile])
   .inputValidator((i: { id: string; done: boolean }) => z.object({ id: z.string().uuid(), done: z.boolean() }).parse(i))
@@ -654,13 +696,23 @@ export const setFollowUpDone = createServerFn({ method: "POST" }).middleware([re
     return { ok: true };
   });
 
-export const exportApprovedCsv = createServerFn({ method: "GET" }).middleware([requireMrProfile]).handler(async ({ context }) => {
+export const exportApprovedCsv = createServerFn({ method: "GET" }).middleware([requireMrProfile]).inputValidator((input?: { team?: string | undefined }) => z.object({ team: z.string().uuid().optional() }).parse(input ?? {})).handler(async ({ context, data }) => {
   const s = await db();
-  const { data, error } = await scoped(
-    s.from("call_reports").select("*").eq("status", "approved").order("created_at", { ascending: false }),
-    context.profile,
-  );
-  if (error) throw error;
-  // Ordered by call date in code: SQL DESC puts NULL call_datetime (time unknown) first.
-  return toExportCsv(data as Record<string, unknown>[]);
+  const teamIds = data.team ? selectedTeamIds(data.team, await reportHierarchy(s, context.profile)) : undefined;
+  const rows: Record<string, unknown>[] = [];
+  let lastId: string | undefined;
+  while (true) {
+    const query = scoped(
+      s.from("call_reports").select("*").eq("status", "approved").order("id").limit(250),
+      context.profile,
+    );
+    if (teamIds) query.in("mr_profile_id", teamIds);
+    if (lastId) query.gt("id", lastId);
+    const { data, error } = await query;
+    if (error) throw error;
+    const lastRow = data.at(-1);
+    if (!lastRow) return toExportCsv(rows);
+    rows.push(...data);
+    lastId = lastRow.id;
+  }
 });

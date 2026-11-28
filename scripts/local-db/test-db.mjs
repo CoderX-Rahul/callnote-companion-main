@@ -30,6 +30,7 @@ const child = spawn(
     "src/test/hierarchy.integration.test.ts",
     "src/test/draft-idempotency.integration.test.ts",
     "src/test/pob.integration.test.ts",
+    "src/test/report-pagination.integration.test.ts",
   ],
   {
     cwd: REPO_ROOT,

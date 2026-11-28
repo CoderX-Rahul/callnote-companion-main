@@ -50,6 +50,8 @@ export const EXPORT_EXTRA_COLUMNS = [
   "pob_stated_unit_prices",
   "pob_evidence",
   "pob_warnings",
+  "pob_unit_ptr_snapshots",
+  "pob_ptr_line_values",
 ] as const;
 
 export const EXPORT_COLUMNS = [...CSV_COLUMNS, ...EXPORT_EXTRA_COLUMNS] as const;
@@ -96,6 +98,8 @@ export function flattenReportForExport(row: Record<string, unknown>): Record<str
     pob_stated_unit_prices: list(pob.lines.map((line) => line.stated_unit_price)),
     pob_evidence: list(pob.lines.map((line) => line.evidence)),
     pob_warnings: list(pob.lines.map((line) => line.warnings.join(", "))),
+    pob_unit_ptr_snapshots: list(pob.lines.map((line) => line.unit_ptr_snapshot)),
+    pob_ptr_line_values: list(pob.lines.map((line) => line.ptr_line_value)),
   };
 }
 
