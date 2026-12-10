@@ -756,7 +756,7 @@ STRICT RULES:
 - hcp_tier: record A, B or C only when the note explicitly states the doctor's tier; never infer or assign a tier from the conversation. Otherwise null.
 - access_quality: choose from the allowed values only when the interaction is explicitly described; otherwise Unknown.
 - Orders / POB are OPTIONAL: return an empty array unless an order or order intent is explicitly discussed. Do not treat samples, prescriptions, or a doctor's interest as a booked order.
-- For each order, preserve the exact product mention and candidate IDs only from the product list. Quantity, status, scheme mention, stated unit price, and evidence must come from the original note; use null or Unknown when unstated. Status is Booked only for an explicit order commitment, Tentative for an explicitly tentative order, otherwise Unknown. Evidence must be an exact quote of at least five characters from the original note. Never infer MRP, scheme, quantity, order value, or free goods.
+- For each order, preserve the exact product mention and candidate IDs only from the product list. Quantity, status, scheme mention, stated unit price, and evidence must come from the original note; use null or Unknown when unstated. Status is Booked only for an explicit order commitment, Tentative for an explicitly tentative order, otherwise Unknown. Evidence must be an exact quote of at least five characters from the original note. When a scheme is stated, copy its wording into scheme_mention and include both the product and the scheme terms in the same evidence quote for that order. Never infer MRP, scheme, quantity, order value, or free goods.
 
 DOCTORS:
 ${doctorList}

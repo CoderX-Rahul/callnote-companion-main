@@ -12,8 +12,9 @@ if (!supabaseUrl || !serviceRoleKey) {
   console.error("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required in .env.local.");
   process.exit(1);
 }
+let target;
 try {
-  assertRepositoryTarget(supabaseUrl, allowRemote);
+  target = assertRepositoryTarget(supabaseUrl, allowRemote);
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Backend safety check failed.");
   process.exit(1);
@@ -84,14 +85,30 @@ async function main() {
   const authUserIds = new Map();
   const definitions = [...buildHierarchySeed(), ...DEV_EXTRA_PROFILE_DEFINITIONS];
   let orgB = null;
-  if (DEV_EXTRA_PROFILE_DEFINITIONS.some((definition) => definition.organization === "org-b")) {
-    const foundOrgB = await supabase.from("organizations").select("id").eq("name", "Dev Org B").maybeSingle();
+  const orgBDefinition = DEV_EXTRA_PROFILE_DEFINITIONS.find((definition) => definition.organization === "org-b");
+  if (orgBDefinition) {
+    const existingOrgBUser = existingUsers.get(orgBDefinition.email);
+    const existingOrgBProfile = existingOrgBUser
+      ? await supabase.from("mr_profiles").select("organization_id")
+        .eq("user_id", existingOrgBUser.id).eq("employee_code", orgBDefinition.employee_code).maybeSingle()
+      : { data: null, error: null };
+    if (existingOrgBProfile.error) throw new Error("Could not resolve the seeded Org B profile.");
+    let orgQuery = supabase.from("organizations").select("id").eq("name", "Dev Org B");
+    if (existingOrgBProfile.data) orgQuery = orgQuery.eq("id", existingOrgBProfile.data.organization_id);
+    const foundOrgB = await orgQuery.maybeSingle();
     if (foundOrgB.error) throw new Error("Could not read Dev Org B.");
     if (foundOrgB.data) orgB = foundOrgB.data;
     else {
+      if (existingOrgBProfile.data) throw new Error("The seeded Org B profile belongs to an unexpected organization.");
       const insertedOrgB = await supabase.from("organizations").insert({ name: "Dev Org B" }).select("id").single();
       if (insertedOrgB.error || !insertedOrgB.data) throw new Error("Could not create Dev Org B.");
       orgB = insertedOrgB.data;
+    }
+    if (target.isLocal) {
+      const { error } = await supabase.from("organizations")
+        .update({ use_sample_catalog: true })
+        .eq("id", orgB.id);
+      if (error) throw new Error("Could not enable the fictional catalog for local Dev Org B.");
     }
   }
 

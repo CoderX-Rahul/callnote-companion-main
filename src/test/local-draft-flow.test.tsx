@@ -1,17 +1,17 @@
 import { memoryStorage } from "./memory-storage";
 import type { ReactNode } from "react";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Route } from "@/routes/_authenticated/new";
+import { getVoiceIntelligenceAvailability, transcribeVoiceClip } from "@/lib/voice-intelligence.functions";
 
 const mocks = vi.hoisted(() => ({
   create: vi.fn(),
-  checkPc: vi.fn().mockResolvedValue(false),
-  transcribePc: vi.fn(),
-  checkPcFn: vi.fn(),
-  transcribePcFn: vi.fn(),
+  onlineAvailability: vi.fn(async () => false),
+  transcribe: vi.fn(),
   navigate: vi.fn(),
   invalidate: vi.fn(),
+  router: { subscribe: () => () => {} },
   userId: "00000000-0000-4000-8000-000000000001",
 }));
 
@@ -21,6 +21,7 @@ vi.mock("@tanstack/react-router", () => ({
     useRouteContext: () => ({ user: { id: mocks.userId } }),
   }),
   useNavigate: () => mocks.navigate,
+  useRouter: () => mocks.router,
   Link: ({ children }: { children: ReactNode }) => <a href="/review/example">{children}</a>,
 }));
 vi.mock("@tanstack/react-query", () => ({
@@ -28,15 +29,12 @@ vi.mock("@tanstack/react-query", () => ({
 }));
 vi.mock("@tanstack/react-start", () => ({
   useServerFn: (fn: unknown) =>
-    fn === mocks.checkPcFn
-      ? mocks.checkPc
-      : fn === mocks.transcribePcFn
-        ? mocks.transcribePc
-        : mocks.create,
+      fn === getVoiceIntelligenceAvailability ? mocks.onlineAvailability :
+      fn === transcribeVoiceClip ? mocks.transcribe : mocks.create,
 }));
-vi.mock("@/lib/local-speech.functions", () => ({
-  getLocalSpeechAvailability: mocks.checkPcFn,
-  transcribeLocalSpeech: mocks.transcribePcFn,
+vi.mock("@/lib/voice-intelligence.functions", () => ({
+  getVoiceIntelligenceAvailability: vi.fn(),
+  transcribeVoiceClip: vi.fn(),
 }));
 vi.mock("@/lib/reports.functions", () => ({ createDraftFromNote: vi.fn() }));
 vi.mock("@/components/AppShell", () => ({
@@ -45,8 +43,8 @@ vi.mock("@/components/AppShell", () => ({
 }));
 
 afterEach(() => {
-  vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.clearAllMocks();
 });
 
 it("saves a note without an API call and keeps a failed immediate draft across a remount", async () => {
@@ -96,291 +94,115 @@ it("shows the expanded fictional example without replacing an in-progress note",
   expect(screen.getByRole("textbox")).toHaveValue("Note I am already writing.");
 });
 
-it("restores Phase C dictation in Indian English and appends finalized speech to the note", () => {
+it("loads the complete example as editable text without syncing", () => {
   vi.stubGlobal("localStorage", memoryStorage());
-  const instances: FakeSpeech[] = [];
-  class FakeSpeech {
-    lang = "";
-    onend?: () => void;
-    onresult?: (event: import("@/lib/voice-dictation").SpeechRecognitionEventLike) => void;
-    start = vi.fn();
-    stop = vi.fn(() => this.onend?.());
-    abort = vi.fn();
-    constructor() {
-      instances.push(this);
-    }
+  mocks.create.mockClear();
+  const Page = Route.options.component!;
+  render(<Page />);
+  fireEvent.click(screen.getByText("Use example"));
+  fireEvent.click(screen.getByRole("button", { name: "Load example into empty note" }));
+  const note = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Call note" });
+  expect(note.value).toContain("Dr. Anita Sharma");
+  expect(note.value).toContain("Doctor commitment and outcome");
+  expect(note.value).toContain("10+1 offer");
+  expect(note.value).toContain("5% discount");
+  expect(note.value.length).toBeLessThanOrEqual(note.maxLength);
+  expect(mocks.create).not.toHaveBeenCalled();
+});
+
+it("syncs ten queued notes as distinct drafts and keeps their review links", async () => {
+  vi.stubGlobal("localStorage", memoryStorage());
+  mocks.create.mockReset().mockImplementation(async ({ data }) => ({
+    status: "done",
+    id: data.clientDraftId,
+  }));
+  const Page = Route.options.component!;
+  render(<Page />);
+  const notes = Array.from({ length: 10 }, (_, i) => `Fictional clinic call number ${i + 1}.`);
+  for (const note of notes) {
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: note } });
+    fireEvent.click(screen.getByRole("button", { name: "Save locally" }));
   }
-  vi.stubGlobal("SpeechRecognition", FakeSpeech);
-  const Page = Route.options.component!;
-  render(<Page />);
-  const note = screen.getByRole("textbox", { name: "Call note" });
-  fireEvent.change(note, { target: { value: "Met the doctor." } });
-  fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
-  const speech = instances[0]!;
-  expect(speech.lang).toBe("en-IN");
-  act(() =>
-    speech.onresult?.({
-      resultIndex: 0,
-      results: [
-        { isFinal: false, 0: { transcript: "Interim words" } },
-        { isFinal: true, 0: { transcript: "Requested a brochure.", confidence: 0 } },
-      ],
-    }),
-  );
-  expect(note).toHaveValue("Met the doctor. Requested a brochure.");
-  fireEvent.click(screen.getByRole("button", { name: "Stop voice input" }));
-  expect(speech.stop).toHaveBeenCalledOnce();
-  expect(speech.start).toHaveBeenCalledOnce();
+  expect(mocks.create).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Sync all drafts" }));
+  const links = await screen.findAllByRole("link", { name: "Review generated draft" });
+  expect(links).toHaveLength(10);
+  expect(mocks.create.mock.calls.map(([{ data }]) => data.note)).toEqual(notes);
+  expect(new Set(mocks.create.mock.calls.map(([{ data }]) => data.clientDraftId)).size).toBe(10);
 });
 
-it("offers the HTTPS Android page when the phone opens the HTTP test port", () => {
-  vi.stubGlobal("localStorage", memoryStorage());
-  vi.stubGlobal("isSecureContext", false);
-  vi.stubGlobal("location", new URL("http://10.122.158.89:8081/new"));
-  const recognizer = vi.fn();
-  vi.stubGlobal("SpeechRecognition", recognizer);
-  const Page = Route.options.component!;
-  render(<Page />);
-  expect(screen.getByRole("link", { name: "Open the HTTPS test page" })).toHaveAttribute(
-    "href",
-    "https://10.122.158.89:8443/new",
-  );
-  expect(screen.queryByRole("button", { name: "Start voice input" })).toBeNull();
-  expect(recognizer).not.toHaveBeenCalled();
-});
-
-it("starts fresh recognition after a browser network error and keeps manual stop available", () => {
-  vi.useFakeTimers();
-  vi.stubGlobal("localStorage", memoryStorage());
-  const sessions: FakeSpeech[] = [];
-  class FakeSpeech {
-    lang = "";
-    onend?: () => void;
-    onerror?: (event: { error: string }) => void;
-    start = vi.fn();
-    stop = vi.fn(() => this.onend?.());
-    abort = vi.fn();
-    constructor() {
-      sessions.push(this);
-    }
-  }
-  vi.stubGlobal("SpeechRecognition", FakeSpeech);
-  const Page = Route.options.component!;
-  render(<Page />);
-  fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
-  act(() => {
-    sessions[0]?.onerror?.({ error: "network" });
-    vi.advanceTimersByTime(500);
-  });
-  expect(sessions).toHaveLength(2);
-  expect(sessions[0]?.abort).toHaveBeenCalledOnce();
-  expect(sessions[1]?.start).toHaveBeenCalledOnce();
-  fireEvent.click(screen.getByRole("button", { name: "Stop voice input" }));
-  act(() => vi.advanceTimersByTime(30_000));
-  expect(sessions).toHaveLength(2);
-  expect(sessions[1]?.stop).toHaveBeenCalledOnce();
-});
-
-it("can use an English on-device model when the browser supports it", async () => {
-  vi.stubGlobal("localStorage", memoryStorage());
-  const devices: OfflineSpeech[] = [];
-  class OfflineSpeech {
-    static available = vi
-      .fn()
-      .mockResolvedValueOnce("unavailable")
-      .mockResolvedValueOnce("downloadable");
-    static install = vi.fn().mockResolvedValue(true);
-    lang = "";
-    processLocally = false;
-    start = vi.fn();
-    abort = vi.fn();
-    constructor() {
-      devices.push(this);
-    }
-  }
-  vi.stubGlobal("SpeechRecognition", OfflineSpeech);
-  const Page = Route.options.component!;
-  render(<Page />);
-  fireEvent.click(screen.getByRole("button", { name: "Enable on-device speech" }));
-  expect(await screen.findByText(/On-device English dictation is ready/)).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
-  expect(OfflineSpeech.install).toHaveBeenCalledWith({
-    langs: ["en-US"],
-    processLocally: true,
-    quality: "dictation",
-  });
-  expect(devices[0]?.lang).toBe("en-US");
-  expect(devices[0]?.processLocally).toBe(true);
-  expect(devices[0]?.start).toHaveBeenCalledOnce();
-});
-
-it("keeps preliminary words on Android when the browser ends without returning a final result", () => {
-  vi.useFakeTimers();
-  vi.stubGlobal("localStorage", memoryStorage());
-  const getUserMedia = vi.fn();
-  vi.stubGlobal("navigator", { userAgent: "Android", mediaDevices: { getUserMedia } });
-  const sessions: MobileSpeech[] = [];
-  class MobileSpeech {
-    continuous = true;
-    onend?: () => void;
-    onresult?: (event: import("@/lib/voice-dictation").SpeechRecognitionEventLike) => void;
-    start = vi.fn();
-    stop = vi.fn(() => this.onend?.());
-    abort = vi.fn();
-    constructor() {
-      sessions.push(this);
-    }
-  }
-  vi.stubGlobal("SpeechRecognition", MobileSpeech);
-  const Page = Route.options.component!;
-  render(<Page />);
-  fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
-  const current = sessions[0]!;
-  expect(current.continuous).toBe(false);
-  expect(getUserMedia).not.toHaveBeenCalled();
-  act(() =>
-    current.onresult?.({
-      resultIndex: 0,
-      results: [{ isFinal: false, 0: { transcript: "Requested the brochure" } }],
-    }),
-  );
-  expect(screen.getByRole("textbox", { name: "Call note" })).toHaveValue("Requested the brochure");
-  act(() => {
-    current.onend?.();
-    vi.advanceTimersByTime(300);
-  });
-  expect(screen.getByRole("textbox", { name: "Call note" })).toHaveValue("Requested the brochure");
-  expect(sessions[1]?.start).toHaveBeenCalledOnce();
-});
-
-it("waits for a late final result after manual stop without duplicating the preliminary words", () => {
-  vi.useFakeTimers();
-  vi.stubGlobal("localStorage", memoryStorage());
-  const sessions: DelayedSpeech[] = [];
-  class DelayedSpeech {
-    onresult?: (event: import("@/lib/voice-dictation").SpeechRecognitionEventLike) => void;
-    onend?: () => void;
-    start = vi.fn();
-    abort = vi.fn();
-    stop = vi.fn(() => {
-      setTimeout(() => {
-        this.onresult?.({
-          resultIndex: 0,
-          results: [{ isFinal: true, 0: { transcript: "Requested the latest brochure." } }],
-        });
-        this.onend?.();
-      }, 1200);
-    });
-    constructor() {
-      sessions.push(this);
-    }
-  }
-  vi.stubGlobal("SpeechRecognition", DelayedSpeech);
-  const Page = Route.options.component!;
-  render(<Page />);
-  fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
-  act(() =>
-    sessions[0]?.onresult?.({
-      resultIndex: 0,
-      results: [{ isFinal: false, 0: { transcript: "Requested the brochure" } }],
-    }),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Stop voice input" }));
-  act(() => vi.advanceTimersByTime(1200));
-  expect(screen.getByRole("textbox", { name: "Call note" })).toHaveValue(
-    "Requested the latest brochure.",
-  );
-  expect(screen.getByRole("textbox", { name: "Call note" })).not.toHaveAttribute("readonly");
-});
-
-it("passes the selected desktop microphone track to speech recognition and releases it after stopping", async () => {
+it("transcribes an explicit upload, preserves the source, and sends only the reviewed note for draft creation", async () => {
   vi.stubGlobal("localStorage", memoryStorage());
   vi.stubGlobal("isSecureContext", true);
-  vi.stubGlobal("AudioContext", undefined);
-  const stopTrack = vi.fn();
-  const track = { kind: "audio", readyState: "live", stop: stopTrack };
-  const getUserMedia = vi.fn().mockResolvedValue({
-    getAudioTracks: () => [track],
-    getTracks: () => [track],
+  const stopped = vi.fn();
+  const track = { stop: stopped, addEventListener: vi.fn() };
+  const microphone = vi.fn(async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }));
+  vi.stubGlobal("navigator", { onLine: true, mediaDevices: { getUserMedia: microphone } });
+  vi.stubGlobal("MediaRecorder", class {
+    static isTypeSupported = () => true;
+    state = "inactive";
+    ondataavailable?: (event: { data: Blob }) => void;
+    onstop?: () => void;
+    start() { this.state = "recording"; }
+    stop() {
+      this.state = "inactive";
+      queueMicrotask(() => {
+        this.ondataavailable?.({ data: new Blob(["mock recording"]) });
+        this.onstop?.();
+      });
+    }
   });
+  mocks.onlineAvailability.mockResolvedValueOnce(true);
+  mocks.transcribe.mockRejectedValueOnce(new Error("interrupted"));
+  mocks.transcribe.mockResolvedValueOnce({ ok: true, transcript: "Discussed Cardiovex and PTR.", originalTranscript: "Doctor ne Cardiovex ka PTR poochha." });
+  mocks.create.mockResolvedValueOnce({
+    status: "done",
+    id: "00000000-0000-4000-8000-000000000002",
+  });
+
+  const Page = Route.options.component!;
+  render(<Page />);
+  fireEvent.click(await screen.findByRole("button", { name: "Dictate with Sarvam" }));
+  expect(screen.queryByRole("combobox", { name: "Language" })).not.toBeInTheDocument();
+  expect(microphone).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
+  const send = await screen.findByRole("button", { name: "Send to Sarvam" });
+  expect(stopped).toHaveBeenCalled();
+  expect(mocks.transcribe).not.toHaveBeenCalled();
+  fireEvent.click(send);
+  await screen.findByText(/connection was interrupted/i);
+  fireEvent.click(screen.getByRole("button", { name: "Send to Sarvam" }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "Review English text" }), {
+    target: { value: "Discussed Cardiovex 10 mg and confirmed PTR." },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Use this note" }));
+  expect(mocks.create).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: /create draft now/i }));
+  await waitFor(() => expect(mocks.create).toHaveBeenCalledOnce());
+  expect(mocks.create.mock.calls[0]?.[0].data).toMatchObject({
+    note: "Discussed Cardiovex 10 mg and confirmed PTR.",
+    originalVoiceTranscript: "Doctor ne Cardiovex ka PTR poochha.",
+    expectedUserId: mocks.userId,
+  });
+});
+
+it("handles denied speech microphone access and leaves the note editable", async () => {
+  vi.stubGlobal("localStorage", memoryStorage());
+  vi.stubGlobal("isSecureContext", true);
   vi.stubGlobal("navigator", {
-    userAgent: "Mozilla/5.0 (Windows NT 10.0) Chrome/135.0.0.0",
-    mediaDevices: {
-      getUserMedia,
-      enumerateDevices: vi
-        .fn()
-        .mockResolvedValue([{ kind: "audioinput", deviceId: "headset", label: "USB Headset" }]),
-    },
+    onLine: true,
+    mediaDevices: { getUserMedia: vi.fn().mockRejectedValue(new DOMException("Denied", "NotAllowedError")) },
   });
-  const start = vi.fn();
-  class DesktopSpeech {
-    onend?: () => void;
-    start = start;
-    stop = vi.fn(() => this.onend?.());
-    abort = vi.fn();
-  }
-  vi.stubGlobal("SpeechRecognition", DesktopSpeech);
+  vi.stubGlobal("MediaRecorder", class { static isTypeSupported = () => true; });
+  mocks.onlineAvailability.mockResolvedValueOnce(true);
   const Page = Route.options.component!;
   render(<Page />);
-  const microphone = await screen.findByRole("combobox", { name: /Microphone/ });
-  fireEvent.change(microphone, { target: { value: "headset" } });
-  fireEvent.click(screen.getByRole("button", { name: "Start voice input" }));
-  await act(async () => {});
-  expect(getUserMedia).toHaveBeenCalledWith({ audio: { deviceId: { exact: "headset" } } });
-  expect(start).toHaveBeenCalledWith(track);
-  fireEvent.click(screen.getByRole("button", { name: "Stop voice input" }));
-  expect(stopTrack).toHaveBeenCalledOnce();
-});
-
-it("writes recognized PC speech into the note before dictation stops", async () => {
-  vi.stubGlobal("localStorage", memoryStorage());
-  vi.stubGlobal("isSecureContext", true);
-  const stopTrack = vi.fn();
-  const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [{ stop: stopTrack }] });
-  vi.stubGlobal("navigator", { userAgent: "FieldIQ test", mediaDevices: { getUserMedia } });
-  class FakeContext {
-    sampleRate = 16000;
-    state = "running";
-    destination = {};
-    audioWorklet = { addModule: vi.fn().mockResolvedValue(undefined) };
-    resume = vi.fn().mockResolvedValue(undefined);
-    close = vi.fn().mockResolvedValue(undefined);
-    createMediaStreamSource() {
-      return { connect: vi.fn() };
-    }
-  }
-  const processors: FakeWorklet[] = [];
-  class FakeWorklet {
-    port = {
-      onmessage: null as ((event: { data: Float32Array | string }) => void) | null,
-      postMessage: vi.fn(),
-    };
-    connect = vi.fn();
-    disconnect = vi.fn();
-    constructor() {
-      processors.push(this);
-    }
-  }
-  vi.stubGlobal("AudioContext", FakeContext);
-  vi.stubGlobal("AudioWorkletNode", FakeWorklet);
-  mocks.checkPc.mockResolvedValueOnce(true);
-  mocks.transcribePc.mockResolvedValueOnce({ status: "ok", text: "Requested a brochure." });
-  const Page = Route.options.component!;
-  render(<Page />);
-  fireEvent.click(await screen.findByRole("button", { name: "Start PC dictation" }));
-  await screen.findByText(/PC dictation is listening/);
-  const processor = processors[0]!;
-  await act(async () => {
-    processor.port.onmessage?.({ data: new Float32Array(2048).fill(0.1) });
-    for (let i = 0; i < 5; i++) processor.port.onmessage?.({ data: new Float32Array(2048) });
-  });
-  expect(screen.getByRole("textbox", { name: "Call note" })).toHaveValue("Requested a brochure.");
-  expect(screen.getByRole("button", { name: "Stop PC dictation" })).toBeEnabled();
-  const form = mocks.transcribePc.mock.calls[0]?.[0].data as FormData;
-  expect(form.get("sampleRate")).toBe("16000");
-  expect(form.get("owner")).toBe(mocks.userId);
-  expect(form.get("audio")).toBeInstanceOf(File);
-  fireEvent.click(screen.getByRole("button", { name: "Stop PC dictation" }));
-  await act(async () => processor.port.onmessage?.({ data: "flushed" }));
-  expect(stopTrack).toHaveBeenCalledOnce();
+  fireEvent.click(await screen.findByRole("button", { name: "Dictate with Sarvam" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+  await screen.findByText(/microphone permission was denied/i);
+  const note = screen.getByRole("textbox", { name: "Call note" });
+  fireEvent.change(note, { target: { value: "Typed field observation" } });
+  expect(note).toHaveValue("Typed field observation");
+  expect(mocks.transcribe).not.toHaveBeenCalled();
 });

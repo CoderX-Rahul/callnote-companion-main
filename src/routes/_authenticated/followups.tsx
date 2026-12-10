@@ -9,12 +9,16 @@ import { Button } from "@/components/ui/button";
 import { listFollowUps, setFollowUpDone } from "@/lib/reports.functions";
 import { todayIST } from "@/lib/report-rules";
 
-const fuQ = (done = false, page = 0) => queryOptions({
-  queryKey: ["followups", done, page],
-  queryFn: () => listFollowUps({ data: { done, page } }),
+type FollowUpTab = "Pending" | "Completed" | "Manager approvals";
+
+const fuQ = (userId: string, tab: FollowUpTab = "Pending", page = 0) => queryOptions({
+  queryKey: ["followups", userId, tab, page],
+  queryFn: () => listFollowUps({ data: { done: tab === "Completed", approvals: tab === "Manager approvals", page } }),
 });
 
 export const Route = createFileRoute("/_authenticated/followups")({
+  validateSearch: (search: Record<string, unknown>): { approvals?: boolean } =>
+    search["approvals"] === true ? { approvals: true } : {},
   head: () => ({
     meta: [
       { property: "og:type", content: "website" },
@@ -25,36 +29,49 @@ export const Route = createFileRoute("/_authenticated/followups")({
       { property: "og:description", content: "Upcoming follow-up tasks from approved call reports." },
     ],
   }),
-  loader: ({ context }) => context.queryClient.ensureQueryData(fuQ()),
+  loader: ({ context }) => context.queryClient.ensureQueryData(fuQ(context.user.id)),
   component: FollowUps,
 });
 
 function FollowUps() {
-  const [done, setDone] = useState(false);
+  const { user } = Route.useRouteContext();
+  const { approvals } = Route.useSearch();
+  return <FollowUpsForUser key={`${user.id}:${!!approvals}`} userId={user.id} showApprovals={!!approvals} />;
+}
+
+function FollowUpsForUser({ userId, showApprovals }: { userId: string; showApprovals: boolean }) {
+  const { isAreaManager } = Route.useLoaderData();
+  const [tab, setTab] = useState<FollowUpTab>(showApprovals && isAreaManager ? "Manager approvals" : "Pending");
   const [page, setPage] = useState(0);
-  const { data, isFetching, isError, refetch } = useQuery(fuQ(done, page));
+  const [updating, setUpdating] = useState<string | null>(null);
+  const { data, isFetching, isError, refetch } = useQuery(fuQ(userId, tab, page));
   const toggle = useServerFn(setFollowUpDone);
   const qc = useQueryClient();
   const today = todayIST();
 
   async function set(id: string, v: boolean) {
+    setUpdating(id);
     try {
-      await toggle({ data: { id, done: v } });
-      await qc.invalidateQueries();
+      await toggle({ data: { id, done: v, expectedUserId: userId } });
+      if (page > 0 && data?.rows.length === 1) setPage(page - 1);
     } catch {
-      toast.error("Could not update follow-up. Please try again.");
+      toast.error("Could not update follow-up. Check its current status and try again.");
+    } finally {
+      await qc.invalidateQueries();
+      setUpdating(null);
     }
   }
 
   const Item = ({ f }: { f: NonNullable<typeof data>["rows"][number] }) => {
     const overdue = !f.follow_up_done && f.follow_up_due && f.follow_up_due < today;
     return (
-      <div className="flex items-center gap-3 rounded-2xl bg-card p-4 shadow-card">
-        {f.is_owner && (
+      <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-card p-4 shadow-card">
+        {f.can_toggle && (
           <button
             aria-label={f.follow_up_done ? "Mark not done" : "Mark done"}
             onClick={() => set(f.id, !f.follow_up_done)}
-            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full border-2 ${f.follow_up_done ? "border-success bg-success text-primary-foreground" : "border-input"}`}
+            disabled={updating !== null}
+            className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full border-2 disabled:opacity-50 ${f.follow_up_done ? "border-success bg-success text-primary-foreground" : "border-input"}`}
           >
             {f.follow_up_done && <Check className="h-5 w-5" />}
           </button>
@@ -68,7 +85,13 @@ function FollowUps() {
             </span>
           </div>
           {!f.is_owner && <div className="text-xs text-muted-foreground">Rep: {f.rep_name}</div>}
+          {f.awaiting_approval && <div className="text-xs font-medium text-muted-foreground">Requires area manager approval</div>}
         </Link>
+        {f.can_approve && (
+          <Button size="sm" disabled={updating !== null} onClick={() => set(f.id, true)}>
+            {updating === f.id ? "Confirming…" : "Confirm completed"}
+          </Button>
+        )}
       </div>
     );
   };
@@ -76,15 +99,15 @@ function FollowUps() {
   return (
     <AppShell>
       <PageHeader title="Follow-ups" subtitle="From approved reports" />
-      <div className="mb-4 flex gap-2" role="group" aria-label="Follow-up status">
-        {[false, true].map((completed) => (
+      <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label="Follow-up status">
+        {(["Pending", "Completed", ...(isAreaManager ? ["Manager approvals"] : [])] as FollowUpTab[]).map((option) => (
           <Button
-            key={String(completed)}
-            aria-pressed={done === completed}
-            variant={done === completed ? "default" : "outline"}
-            onClick={() => { setDone(completed); setPage(0); }}
+            key={option}
+            aria-pressed={tab === option}
+            variant={tab === option ? "default" : "outline"}
+            onClick={() => { setTab(option); setPage(0); }}
           >
-            {completed ? "Completed" : "Pending"}
+            {option}
           </Button>
         ))}
       </div>
@@ -92,7 +115,11 @@ function FollowUps() {
       {isError && <Button variant="outline" onClick={() => void refetch()}>Retry loading follow-ups</Button>}
       {data?.rows.length === 0 && (
         <p className="py-6 text-center text-sm text-muted-foreground">
-          {page ? "No follow-ups on this page." : done ? "No completed follow-ups yet." : "Nothing pending."}
+          {page ? "No follow-ups on this page." : {
+            Pending: "Nothing pending.",
+            Completed: "No completed follow-ups yet.",
+            "Manager approvals": "No overdue follow-ups awaiting your approval.",
+          }[tab]}
         </p>
       )}
       <div className="space-y-2">{data?.rows.map((f) => <Item key={f.id} f={f} />)}</div>

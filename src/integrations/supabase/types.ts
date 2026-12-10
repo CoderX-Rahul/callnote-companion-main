@@ -43,6 +43,7 @@ export type Database = {
           normalized_note: string | null
           organization_id: string
           original_doctor_mention: string | null
+          original_voice_transcript: string | null
           original_note: string
           product_ids: string[]
           product_names: string[]
@@ -81,6 +82,7 @@ export type Database = {
           normalized_note?: string | null
           organization_id: string
           original_doctor_mention?: string | null
+          original_voice_transcript?: string | null
           original_note: string
           product_ids?: string[]
           product_names?: string[]
@@ -119,6 +121,7 @@ export type Database = {
           normalized_note?: string | null
           organization_id?: string
           original_doctor_mention?: string | null
+          original_voice_transcript?: string | null
           original_note?: string
           product_ids?: string[]
           product_names?: string[]
@@ -519,7 +522,10 @@ export type Database = {
       [_ in never]: never
     }
     Functions: {
-      [_ in never]: never
+      set_follow_up_done: {
+        Args: { p_report_id: string; p_actor_user_id: string; p_done: boolean }
+        Returns: boolean
+      }
     }
     Enums: {
       [_ in never]: never

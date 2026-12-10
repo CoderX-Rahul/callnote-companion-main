@@ -19,7 +19,7 @@
 - Approval/validation rules are pure functions in `src/lib/report-rules.ts`, shared by UI and server and covered by `src/test/report-rules.test.ts`.
 - A database BEFORE UPDATE trigger locks approved report content, preserves original notes, validates approval, and writes field/status/follow-up audit entries in the same transaction; server updates use optimistic concurrency to reject stale draft saves.
 - Draft deletion is a soft delete under migration `0012`: only an undeleted draft can be marked deleted; deletion is audited with the verified `updated_by` actor. Deleted rows cannot be restored or edited and are filtered from all report queries. Hard DELETE is rejected unless a maintenance transaction runs `select set_config('app.allow_hard_delete', 'on', true)`; use this only for test/maintenance cleanup.
-- The sole home route remains the gated index at `/`; public `/auth` completes OAuth before navigating home, avoiding duplicate root routes and sign-in refresh loops.
+- The sole home route remains the gated index at `/`; public `/auth` verifies the employee session and active profile before navigating home, avoiding duplicate root routes and sign-in refresh loops.
 - Doctor selection uses client-safe deterministic search over existing master data; only selected master IDs are authoritative, preserving extraction provenance.
 - Glossary definitions and normalization live in a versioned client-safe module; extraction stores normalized input and version alongside the immutable original note without additional AI calls.
 - Call dates use call_date_only; call_datetime stays null when time is unknown. Shared validation and the atomic database trigger allow either valid date representation, keeping historical timestamp reports compatible.
@@ -52,9 +52,9 @@
 
 ## Local development
 - `npm run dev:ipv4` runs the same dev server with Node DNS order set to IPv4 first.
-- `npm run dev` loads `.env.local` into the Node server process; `npm run dev:local` also checks the local backend target before starting. `/~oauth/initiate` is provided only by Lovable hosting, so use the developer password form on `localhost` or `127.0.0.1`.
+- `npm run dev` loads `.env.local` into the Node server process; `npm run dev:local` also checks the local backend target before starting. Use the developer password form on `localhost` or `127.0.0.1`.
 - For Android or other devices on the same trusted Wi-Fi, run `npm run dev:local -- --lan <PC-private-IPv4> --port 8081 --strictPort`. Open the PC address on port 8081 and use Developer sign-in. The browser uses the PC address for the Supabase API while server-side Supabase calls continue using loopback. This mode leaves .env.local unchanged.
-- For microphone testing on Android, add `--lan-https` and specify a free port, such as 8443. The Vite runner reads `.fieldiq-https.local/server-key.pem` and `.fieldiq-https.local/server-cert.pem` and proxies only browser Auth requests to loopback Supabase. Use a certificate with the PC IP as a SAN and a CA the Android browser trusts. Keep the key on the PC and transfer only the public CA certificate. Plain LAN HTTP does not provide a secure context for microphone access.
+- To use HTTPS for local LAN development, add `--lan-https` and specify a free port, such as 8443. The Vite runner reads `.fieldiq-https.local/server-key.pem` and `.fieldiq-https.local/server-cert.pem` and proxies only browser Auth requests to loopback Supabase. Use a certificate with the PC IP as a SAN and a CA the Android browser trusts. Keep the key on the PC and transfer only the public CA certificate.
 - For local database development, use the isolated `fieldiq-local` Supabase stack. Its API and PostgreSQL ports are 56321 and 56322. Keep fixture data clearly marked and never point local scripts at the tracked Lovable Cloud project.
 - A sign-in user needs an active `mr_profiles` row. Use `src/test/local-dev-seed.template.sql` as a manual template after creating pre-confirmed auth users; never put credentials or real ids in the repository.
 - Use separate browser profiles or incognito windows to hold MR and manager sessions at the same time. The app has a sign-out control in `AppShell`.
@@ -62,8 +62,8 @@
 - Manager sees MR A's and MR B's reports in dashboard counts, history, follow-ups and export, but sees nothing from Org B.
 - Org B MR sees none of Org A's data; a direct `/review/<id>` of an Org A report must fail.
 - A signed-in user without an `mr_profiles` row, and one with `active=false`, must both get the not-provisioned message and no data.
-- Doctor and product master lists are global, not organization-scoped; all profiles see the same lists.
-- Hierarchy managers have read-only access to reports owned by subordinates; only the report owner can edit, approve, delete a draft or mark a follow-up done.
+- Doctor and product master lists are organization-scoped through `company_catalog` (migration `0025`). Only organizations explicitly configured to use the fictional sample catalog see sample entries. A pricing scheme inherits its product?s scope.
+- Only report owners can edit, approve, or delete their reports. Overdue MR follow-ups require completion confirmation from the directly assigned ASM in Follow-ups.
 
 ## Product Order Booking (Part B)
 - Migrations `0014`–`0019` are additive. `0014` adds fictional MRP/schemes, `0015` adds the immutable AI POB snapshot plus validated projection/audit, `0016` adds monthly IST totals, `0017` fixes distinct call counting for multi-line reports, `0018` counts POB edits in `edit_count`, and `0019` preserves unknown free-unit counts as null. Do not edit applied migrations.
@@ -78,7 +78,7 @@
 ## Phase 4A-2: five-role sales hierarchy
 - Sales ranks are `mr < asm < rsm < zsm < nsm`; `admin` and legacy `manager` remain valid organization-wide readers outside the chain. `reports_to` may skip levels but must point to a strictly higher-ranked profile in the same organization.
 - Read scope: MR and unknown roles see own reports; ASM/RSM/ZSM see their own reports plus every direct and indirect subordinate; NSM/admin/legacy manager see their organization. No role crosses organizations.
-- Write scope: only the report owner may save/edit, approve, delete a draft or mark a follow-up done. Team and organization readers cannot write another profile's report.
+- Write scope: only the report owner may save/edit, approve, or delete a draft. Migration `0022` allows only the directly assigned active ASM in the same organization to close a pending overdue MR follow-up. Completion uses the verified user's ID for the existing report audit.
 - Apply migrations in journal order through `0012` before running the current app. Changing `reports_to` changes who can see an MR's entire report history.
 - Manual matrix (all reports are limited to the caller's organization):
 
@@ -94,7 +94,7 @@
 | Unrecognized role | Own reports only |
 
 - Direct `/review/<id>` for any out-of-scope report fails. A signed-in user without a profile or with `active=false` sees the not-provisioned/inactive message and no data.
-- Doctor and product master lists remain global. Use separate browser profiles to test simultaneous sessions; `AppShell` has sign-out. Seed fixtures are in `src/test/local-dev-seed.template.sql` and must be applied manually.
+- Doctor and product master lists are scoped to the verified organization. Use separate browser profiles to test simultaneous sessions; `AppShell` has sign-out. Seed fixtures are in `src/test/local-dev-seed.template.sql` and must be applied manually.
 
 ## Local backend (Phase 4A-3)
 - `.env.local` overrides the tracked Lovable-managed `.env` locally. Copy `.env.local.example` to `.env.local`; keep values out of source control and never put server secrets in `VITE_*`. The local dev runner uses Node `--env-file=.env.local` because the Vite plugin only loads `VITE_*` variables.
@@ -105,7 +105,3 @@
 - AI overrides are optional: `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_REASONING`. The Lovable gateway remains unchanged by default. OpenAI uses Responses API; Gemini/OpenAI-compatible chat endpoints use Chat Completions and Gemini-specific request normalization. Extraction quality depends on the selected model; prompts, output schema and validation remain in the server helper.
 - Migration `0012` is additive; never edit migrations `0000`–`0011`. SQL integration tests run in transactions and roll back. Any explicit cleanup hard DELETE must set the transaction-local `app.allow_hard_delete` escape hatch first.
 - Target safety checks run before database connections and reject the tracked Lovable backend/project ID. `.env.local` and `dev-users.local` match the existing `*.local` ignore rule. Never share either file or paste credentials into logs.
-
-## Voice dictation (Part C)
-- The new-report page offers optional `en-IN` browser speech recognition only when the standard or WebKit-prefixed Web Speech API is available. Interim words appear provisionally in the note editor and can be retained when the browser ends a recognition session early. The Windows local-dev fallback sends short, authenticated PCM clips to the same FieldIQ PC, uses the installed English dictation engine, and appends each returned phrase. Users review and manually submit the note. Dictation must never auto-submit, make an extra external AI call, or store audio.
-- Show the user that the browser vendor's speech service may receive audio. Microphone access requires HTTPS or localhost; a plain LAN URL such as `http://192.168.x.x` is not a secure context. Unsupported browsers hide the control.

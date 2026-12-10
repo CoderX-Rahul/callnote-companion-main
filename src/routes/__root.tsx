@@ -14,6 +14,7 @@ import appCss from "../styles.css?url";
 import { Toaster } from "@/components/ui/sonner";
 import { reportLovableError } from "../lib/lovable-error-reporting";
 import { supabase } from "@/integrations/supabase/client";
+import { voiceAuthChanging } from "@/lib/voice-intelligence";
 
 function NotFoundComponent() {
   return (
@@ -38,11 +39,17 @@ function NotFoundComponent() {
 }
 
 function ErrorComponent({ error, reset }: ErrorComponentProps) {
-  console.error(error);
   const router = useRouter();
   useEffect(() => {
+    const pathname = router.state.location.pathname;
+    if (/^\/(new|review)(\/|$)/.test(pathname)) {
+      // Report inputs can contain dictated or typed notes. Avoid forwarding raw errors on these routes.
+      console.error("Report form could not be displayed.");
+      return;
+    }
+    console.error(error);
     reportLovableError(error, { boundary: "tanstack_root_error_component" });
-  }, [error]);
+  }, [error, router]);
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4">
@@ -125,6 +132,7 @@ function RootComponent() {
   useEffect(() => {
     const { data } = supabase.auth.onAuthStateChange((event) => {
       if (event !== "SIGNED_IN" && event !== "SIGNED_OUT" && event !== "USER_UPDATED") return;
+      window.dispatchEvent(new Event(voiceAuthChanging));
       if (event === "SIGNED_OUT") {
         void queryClient.cancelQueries().then(() => { queryClient.clear(); void router.invalidate(); });
       } else {

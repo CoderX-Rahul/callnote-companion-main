@@ -70,7 +70,7 @@
 
 :root {
   --radius: 0.875rem;
-  --background: oklch(0.975 0.006 200);
+  --background: oklch(0.975 0.008 222);
   --foreground: oklch(0.22 0.03 230);
   --card: oklch(1 0 0);
   --card-foreground: oklch(0.22 0.03 230);
@@ -94,7 +94,7 @@
   --border: oklch(0.9 0.012 220);
   --input: oklch(0.88 0.015 220);
   --ring: oklch(0.55 0.1 200);
-  --gradient-hero: linear-gradient(135deg, oklch(0.4 0.08 215), oklch(0.52 0.1 190));
+  --gradient-hero: radial-gradient(ellipse at 92% 12%, oklch(0.52 0.10 181 / 78%), transparent 58%), linear-gradient(122deg, oklch(0.25 0.05 246), oklch(0.34 0.074 212));
   --shadow-card: 0 1px 2px oklch(0.3 0.03 230 / 6%), 0 6px 20px -8px oklch(0.3 0.05 220 / 14%);
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
@@ -120,6 +120,11 @@
   --popover-foreground: oklch(0.984 0.003 247.858);
   --primary: oklch(0.929 0.013 255.508);
   --primary-foreground: oklch(0.208 0.042 265.755);
+  --primary-soft: oklch(0.31 0.048 221);
+  --success: oklch(0.74 0.13 155);
+  --success-soft: oklch(0.26 0.055 155);
+  --warning: oklch(0.8 0.13 80);
+  --warning-soft: oklch(0.28 0.05 77);
   --secondary: oklch(0.279 0.041 260.031);
   --secondary-foreground: oklch(0.984 0.003 247.858);
   --muted: oklch(0.279 0.041 260.031);
@@ -160,8 +165,33 @@
 }
 
 @utility bg-hero {
+  background-color: oklch(0.25 0.05 246);
   background-image: var(--gradient-hero);
 }
 @utility shadow-card {
   box-shadow: var(--shadow-card);
 }
+
+.workspace-hero::after {
+  position: absolute;
+  inset: 0 0 0 36%;
+  content: "";
+  pointer-events: none;
+  background-image:
+    linear-gradient(oklch(0.99 0 0 / 12%) 1px, transparent 1px),
+    linear-gradient(90deg, oklch(0.99 0 0 / 12%) 1px, transparent 1px);
+  background-size: 32px 32px;
+  mask-image: linear-gradient(110deg, transparent 8%, black 90%);
+}
+
+.ptr-progress {
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: var(--muted);
+  accent-color: var(--success);
+}
+
+.ptr-progress::-webkit-progress-bar { background: var(--muted); }
+.ptr-progress::-webkit-progress-value { background: var(--success); border-radius: 999px; }
+.ptr-progress::-moz-progress-bar { background: var(--success); border-radius: 999px; }

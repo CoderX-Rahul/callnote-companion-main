@@ -142,5 +142,13 @@ describe.skipIf(!runDb)("database-backed monthly POB totals", () => {
     const [wrongOrg] =
       await sql`select * from public.pob_monthly_ptr_totals(${randomUUID()}::uuid,ARRAY[${profileId}::uuid],'2025-02-01','2025-03-31')`;
     expect(wrongOrg).toMatchObject({ booked_calls: "0", booked_value: "0" });
+    const [partial] =
+      await sql`select * from public.pob_monthly_ptr_coverage(${organizationId}::uuid,ARRAY[${profileId}::uuid],'2025-02-01','2025-03-31')`;
+    expect(partial).toMatchObject({
+      booked_calls: "2",
+      booked_lines: "3",
+      missing_ptr_lines: "1",
+      booked_value: "2500.00",
+    });
   });
 });

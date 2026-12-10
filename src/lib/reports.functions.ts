@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import type { Database } from "@/integrations/supabase/types";
 import { computeSubtreeIds, requireMrProfile, scoped, scopedOwn, softDeleteReportQuery, type ScopedMrProfile } from "./mr-auth";
 import { EDITABLE_FIELDS, addDays, combineDateTime, dateFromCallDatetime, filterKnownIds, missingRequired, safeDate, todayIST } from "./report-rules";
 import { toExportCsv } from "./report-export";
@@ -9,7 +10,7 @@ import { intelligenceSchema, normalizeIntelligence, readIntelligence, validateIn
 import { effectivenessSchema, normalizeEffectiveness, readEffectiveness, validateEffectiveness } from "./report-effectiveness";
 import { runIdempotentDraft, sha256Note, type DraftRequestStore, type ExistingDraftRequest } from "./draft-idempotency";
 import { EXTRACTION_SCHEMA_VERSION, normalizePob, pobSchema, readPob, restoreAiStatedPrices, rollUpByDirectReport, sumPobTotals } from "./pob";
-import { fetchPobTotals, loadPobCatalog, loadPobHierarchy, pobReportUpdate } from "./pob-db";
+import { fetchPobTotals, loadCompanyCatalog, loadPobHierarchy, pobReportUpdate } from "./pob-db";
 
 // Every privileged query runs through the service-role client, so each one applies
 // an explicit ownership/organization scope (scoped() in mr-auth) derived from the verified session profile.
@@ -152,17 +153,12 @@ function createDraftRequestStore(client: Db, profileId: string): DraftRequestSto
   };
 }
 
-async function loadMaster() {
-  const s = await db();
-  const [d, catalog] = await Promise.all([
-    s.from("doctors").select("id,name,specialty,clinic,city").order("name"),
-    loadPobCatalog(s),
-  ]);
-  if (d.error) throw d.error;
-  return { doctors: d.data, products: catalog.products, schemes: catalog.schemes };
+async function loadMaster(organizationId: string) {
+  return loadCompanyCatalog(await db(), organizationId);
 }
 
-export const getMasterData = createServerFn({ method: "GET" }).middleware([requireMrProfile]).handler(async () => loadMaster());
+export const getMasterData = createServerFn({ method: "GET" }).middleware([requireMrProfile])
+  .handler(async ({ context }) => loadMaster(context.profile.organization_id));
 
 const PAGE_SIZE = 50;
 const pageInput = z.number().int().nonnegative().max(Math.floor(2_147_483_647 / PAGE_SIZE) - 1).default(0);
@@ -236,7 +232,7 @@ function selectedTeamIds(team: string, hierarchy: Awaited<ReturnType<typeof repo
 
 const monthInput = z.object({
   month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).refine((value) => Number(value.slice(0, 4)) >= 1900),
-  team: z.string().uuid().optional(),
+  team: z.guid().optional(),
 });
 export const getPobSummary = createServerFn({ method: "GET" }).middleware([requireMrProfile])
   .inputValidator((input: z.input<typeof monthInput>) => monthInput.parse(input))
@@ -262,44 +258,66 @@ export const getPobSummary = createServerFn({ method: "GET" }).middleware([requi
     };
   });
 
-const listInput = z.object({
-  page: pageInput,
+const reportFilters = z.object({
   q: z.string().optional(),
-  status: z.enum(["all", "draft", "approved"]).optional(),
   doctorId: z.string().optional(),
-  team: z.string().uuid().optional(),
+  team: z.guid().optional(),
   from: z.string().optional(),
   to: z.string().optional(),
+  unpriced: z.boolean().optional(),
 });
+const listInput = reportFilters.extend({
+  page: pageInput,
+  status: z.enum(["all", "draft", "approved"]).optional(),
+});
+type ReportRow = Database["public"]["Tables"]["call_reports"]["Row"];
+type HistoryRow = Pick<ReportRow, "id" | "status" | "call_datetime" | "call_date_only" | "doctor_name" | "doctor_id" | "product_names" | "purpose" | "rep_name" | "mr_profile_id" | "created_at">;
+
+function applyReportFilters<T extends {
+  eq(column: string, value: string): T;
+  is(column: string, value: null): T;
+  or(expression: string): T;
+}>(query: T, filters: z.output<typeof reportFilters>): T {
+  if (filters.doctorId) query = query.eq("doctor_id", filters.doctorId);
+  const from = safeDate(filters.from);
+  const toExclusive = safeDate(filters.to) && addDays(filters.to!, 1);
+  if (from) query = query.or(`call_date_only.gte.${from},and(call_date_only.is.null,call_datetime.gte.${from}T00:00:00+05:30)`);
+  if (toExclusive) query = query.or(`call_date_only.lt.${toExclusive},and(call_date_only.is.null,call_datetime.lt.${toExclusive}T00:00:00+05:30)`);
+  const text = filters.q?.replace(/[%,()]/g, "").trim();
+  if (text) query = query.or(`doctor_name.ilike.%${text}%,purpose.ilike.%${text}%,original_note.ilike.%${text}%`);
+  if (filters.unpriced) {
+    query = query.eq("unpriced_items.status", "Booked").is("unpriced_items.ptr_line_value", null);
+  }
+  return query;
+}
+
+const unpricedSelection = (unpriced?: boolean) =>
+  unpriced ? ",unpriced_items:report_pob_items!inner()" : "";
 
 export const listReports = createServerFn({ method: "GET" }).middleware([requireMrProfile])
   .inputValidator((i: z.input<typeof listInput>) => listInput.parse(i))
   .handler(async ({ data, context }) => {
     const s = await db();
-    let q = scoped(
+    let query = scoped(
       s.from("call_reports")
-        .select("id,status,call_datetime,call_date_only,doctor_name,doctor_id,product_names,purpose,rep_name,mr_profile_id,created_at")
+        .select(`id,status,call_datetime,call_date_only,doctor_name,doctor_id,product_names,purpose,rep_name,mr_profile_id,created_at${unpricedSelection(data.unpriced)}`)
         .order("created_at", { ascending: false })
         .order("id"),
       context.profile,
     );
-    if (data.team) q = q.in("mr_profile_id", selectedTeamIds(data.team, await reportHierarchy(s, context.profile)));
-    if (data.status && data.status !== "all") q = q.eq("status", data.status);
-    if (data.doctorId) q = q.eq("doctor_id", data.doctorId);
-    if (data.from && safeDate(data.from)) q = q.or(`call_date_only.gte.${data.from},and(call_date_only.is.null,call_datetime.gte.${data.from}T00:00:00+05:30)`);
-    if (data.to && safeDate(data.to)) q = q.or(`call_date_only.lte.${data.to},and(call_date_only.is.null,call_datetime.lte.${data.to}T23:59:59+05:30)`);
-    if (data.q?.trim()) {
-      const t = data.q.trim().replace(/[%,()]/g, "");
-      q = q.or(`doctor_name.ilike.%${t}%,purpose.ilike.%${t}%,original_note.ilike.%${t}%`);
-    }
+    if (data.team) query = query.in("mr_profile_id", selectedTeamIds(data.team, await reportHierarchy(s, context.profile)));
+    if (data.unpriced) query = query.eq("status", "approved");
+    else if (data.status && data.status !== "all") query = query.eq("status", data.status);
     const offset = data.page * PAGE_SIZE;
-    const { data: rows, error } = await q.range(offset, offset + PAGE_SIZE);
+    const { data: rows, error } = await applyReportFilters(query, data)
+      .range(offset, offset + PAGE_SIZE)
+      .overrideTypes<HistoryRow[], { merge: false }>();
     if (error) throw error;
     return reportPage(rows.map(({ mr_profile_id, ...row }) => ({ ...row, is_owner: mr_profile_id === context.profile.id })));
   });
 
 export const getReport = createServerFn({ method: "GET" }).middleware([requireMrProfile])
-  .inputValidator((i: { id: string }) => z.object({ id: z.string().uuid() }).parse(i))
+  .inputValidator((i: { id: string }) => z.object({ id: z.guid() }).parse(i))
   .handler(async ({ data, context }) => {
     const s = await db();
     const r = await scoped(s.from("call_reports").select("*").eq("id", data.id), context.profile).single();
@@ -311,15 +329,16 @@ export const getReport = createServerFn({ method: "GET" }).middleware([requireMr
 
 export const createDraftFromNote = createServerFn({ method: "POST" })
   .middleware([requireMrProfile])
-  .inputValidator((i: { note: string; clientDraftId: string; expectedUserId?: string }) =>
+  .inputValidator((i: { note: string; clientDraftId: string; expectedUserId?: string; originalVoiceTranscript?: string }) =>
     z
       .object({
         note: z
           .string()
           .max(5000, "Notes must be 5,000 characters or fewer.")
           .refine((note) => note.trim().length >= 10, "Please enter at least 10 characters."),
-        clientDraftId: z.string().uuid(),
-        expectedUserId: z.string().uuid().optional(),
+        originalVoiceTranscript: z.string().min(1).max(5000).optional(),
+        clientDraftId: z.guid(),
+        expectedUserId: z.guid().optional(),
       })
       .parse(i),
   )
@@ -331,7 +350,9 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
     try {
       const { logAiTiming, resolveAiLimits, classifyAiError, AiResilienceError } =
         await import("./ai.server");
-      const noteSha = await sha256Note(data.note);
+      const noteSha = await sha256Note(data.originalVoiceTranscript === undefined
+        ? data.note
+        : "\0voice:" + JSON.stringify([data.note, data.originalVoiceTranscript]));
       const s = await db();
       const limits = resolveAiLimits(process.env);
       const store = createDraftRequestStore(s, context.profile.id);
@@ -362,7 +383,7 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
         },
         createReport: async () => {
           const masterStarted = Date.now();
-          const master = await loadMaster();
+          const master = await loadMaster(context.profile.organization_id);
           logAiTiming("master-data", {
             durationMs: Date.now() - masterStarted,
             doctors: master.doctors.length,
@@ -444,6 +465,7 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
               updated_by: context.userId,
               rep_name: context.profile.full_name,
               original_note: data.note,
+              ...(data.originalVoiceTranscript === undefined ? {} : { original_voice_transcript: data.originalVoiceTranscript }),
               intelligence: normalizeIntelligence(x, data.note, prodIds),
               ai_intelligence: normalizeIntelligence(x, data.note, prodIds),
               effectiveness: normalizeEffectiveness(x, data.note, prodIds),
@@ -528,7 +550,7 @@ export const createDraftFromNote = createServerFn({ method: "POST" })
   });
 
 const updateInput = z.object({
-  id: z.string().uuid(),
+  id: z.guid(),
   fields: z.object({
     call_datetime: z.string().nullable(),
     call_date_only: z.string().nullable(),
@@ -558,7 +580,7 @@ export const saveReport = createServerFn({ method: "POST" }).middleware([require
   .inputValidator((i: z.infer<typeof updateInput>) => updateInput.parse(i))
   .handler(async ({ data, context }) => {
     const s = await db();
-    const master = await loadMaster();
+    const master = await loadMaster(context.profile.organization_id);
     const { data: current, error } = await scopedOwn(
       s.from("call_reports").select("*").eq("id", data.id),
       context.profile,
@@ -642,7 +664,7 @@ export const saveReport = createServerFn({ method: "POST" }).middleware([require
   });
 
 export const deleteDraft = createServerFn({ method: "POST" }).middleware([requireMrProfile])
-  .inputValidator((i: { id: string }) => z.object({ id: z.string().uuid() }).parse(i))
+  .inputValidator((i: { id: string }) => z.object({ id: z.guid() }).parse(i))
   .handler(async ({ data, context }) => {
     const s = await db();
     const { error } = await scopedOwn(
@@ -657,13 +679,27 @@ export const deleteDraft = createServerFn({ method: "POST" }).middleware([requir
     return { ok: true };
   });
 
-const followUpInput = z.object({ page: pageInput, done: z.boolean() });
+const followUpInput = z.object({ page: pageInput, done: z.boolean(), approvals: z.boolean().optional() });
 export const listFollowUps = createServerFn({ method: "GET" }).middleware([requireMrProfile])
   .inputValidator((input: z.input<typeof followUpInput>) => followUpInput.parse(input))
   .handler(async ({ data: input, context }) => {
     const s = await db();
+    const profile = context.profile;
+    const isAreaManager = profile.role === "asm";
+    const directMrIds = isAreaManager
+      ? (await reportHierarchy(s, profile))
+          .filter((row) => row.role === "mr" && row.reports_to === profile.id)
+          .map((row) => row.id)
+      : [];
+    if (input.approvals && (!directMrIds.length || input.done)) {
+      return { ...reportPage([]), isAreaManager };
+    }
+    const today = todayIST();
     const offset = input.page * PAGE_SIZE;
-    const { data, error } = await scoped(
+    const queryProfile: ScopedMrProfile = input.approvals
+      ? { ...profile, reportScope: { kind: "profiles", profileIds: directMrIds } }
+      : profile;
+    const query = scoped(
       s.from("call_reports")
         .select("id,doctor_name,follow_up_action,follow_up_due,follow_up_done,product_names,rep_name,mr_profile_id")
         .eq("status", "approved")
@@ -672,47 +708,61 @@ export const listFollowUps = createServerFn({ method: "GET" }).middleware([requi
         .order("follow_up_due", { ascending: true, nullsFirst: false })
         .order("id")
         .range(offset, offset + PAGE_SIZE),
-      context.profile,
+      queryProfile,
     );
+    if (input.approvals) query.lt("follow_up_due", today);
+    const { data, error } = await query;
     if (error) throw error;
-    return reportPage(data.map(({ mr_profile_id, ...row }) => ({ ...row, is_owner: mr_profile_id === context.profile.id })));
+    const rows = data.map(({ mr_profile_id, ...row }) => {
+      const isOwner = mr_profile_id === profile.id;
+      const pastDue = row.follow_up_due !== null && row.follow_up_due < today;
+      const requiresApproval = isOwner && profile.role === "mr" && pastDue;
+      return {
+        ...row,
+        is_owner: isOwner,
+        can_toggle: isOwner && !requiresApproval,
+        awaiting_approval: requiresApproval && !row.follow_up_done,
+        can_approve: !!input.approvals && !row.follow_up_done && pastDue && directMrIds.includes(mr_profile_id ?? ""),
+      };
+    });
+    return { ...reportPage(rows), isAreaManager };
   });
 
 export const setFollowUpDone = createServerFn({ method: "POST" }).middleware([requireMrProfile])
-  .inputValidator((i: { id: string; done: boolean }) => z.object({ id: z.string().uuid(), done: z.boolean() }).parse(i))
+  .inputValidator((i: { id: string; done: boolean; expectedUserId?: string }) =>
+    z.object({ id: z.guid(), done: z.boolean(), expectedUserId: z.guid().optional() }).parse(i),
+  )
   .handler(async ({ data, context }) => {
+    if (data.expectedUserId && data.expectedUserId !== context.userId) {
+      throw new Error("Your signed-in account changed. Reload Follow-ups and try again.");
+    }
     const s = await db();
-    const { error } = await scopedOwn(
-      s.from("call_reports")
-        .update({ follow_up_done: data.done, updated_by: context.userId })
-        .eq("id", data.id)
-        .eq("status", "approved")
-        .not("follow_up_action", "is", null),
-      context.profile,
-    )
-      .select("id")
-      .single();
-    if (error) throw new Error("Approved follow-up not found or update failed.");
+    const { data: changed, error } = await s.rpc("set_follow_up_done", {
+      p_report_id: data.id,
+      p_actor_user_id: context.userId,
+      p_done: data.done,
+    });
+    if (error || !changed) throw new Error("This follow-up is no longer eligible for that update.");
     return { ok: true };
   });
 
-export const exportApprovedCsv = createServerFn({ method: "GET" }).middleware([requireMrProfile]).inputValidator((input?: { team?: string | undefined }) => z.object({ team: z.string().uuid().optional() }).parse(input ?? {})).handler(async ({ context, data }) => {
+export const exportApprovedCsv = createServerFn({ method: "GET" }).middleware([requireMrProfile]).inputValidator((input?: z.input<typeof reportFilters>) => reportFilters.parse(input ?? {})).handler(async ({ context, data }) => {
   const s = await db();
   const teamIds = data.team ? selectedTeamIds(data.team, await reportHierarchy(s, context.profile)) : undefined;
   const rows: Record<string, unknown>[] = [];
   let lastId: string | undefined;
   while (true) {
     const query = scoped(
-      s.from("call_reports").select("*").eq("status", "approved").order("id").limit(250),
+      s.from("call_reports").select(`*${unpricedSelection(data.unpriced)}`).eq("status", "approved").order("id").limit(250),
       context.profile,
     );
     if (teamIds) query.in("mr_profile_id", teamIds);
     if (lastId) query.gt("id", lastId);
-    const { data, error } = await query;
+    const { data: page, error } = await applyReportFilters(query, data).overrideTypes<ReportRow[], { merge: false }>();
     if (error) throw error;
-    const lastRow = data.at(-1);
+    const lastRow = page.at(-1);
     if (!lastRow) return toExportCsv(rows);
-    rows.push(...data);
+    rows.push(...page);
     lastId = lastRow.id;
   }
 });

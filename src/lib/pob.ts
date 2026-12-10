@@ -21,7 +21,8 @@ export const pobLineSchema = z.object({
   product_id: z.string().nullable(),
   quantity: z.number().int().nonnegative().max(999_999_999).nullable(),
   scheme_mention: z.string().nullable(),
-  scheme_id: z.string().uuid().nullable(),
+  scheme_id: z.guid().nullable(),
+  scheme_declined: z.literal(true).optional(),
   status: z.enum(POB_STATUSES),
   free_quantity: z.number().int().nonnegative().nullable(),
   unit_mrp_snapshot: z.number().nonnegative().nullable(),
@@ -115,14 +116,24 @@ export type ParsedSchemeMention =
 
 export function parseSchemeMention(value: string | null | undefined): ParsedSchemeMention | null {
   if (!value) return null;
-  const text = value.trim().replace(/\s+/g, "");
-  const free = /^(\d{1,6})\+(\d{1,6})$/.exec(text);
+  const text = value.trim();
+  const free =
+    /^(\d{1,6})\s*\+\s*(\d{1,6})(?:\s+free)?$/i.exec(text) ??
+    /^buy\s+(\d{1,6})\s*,?\s*get\s+(\d{1,6})\s+free$/i.exec(text);
   if (free)
     return { scheme_type: "free_goods", buy_qty: Number(free[1]), free_qty: Number(free[2]) };
-  const pct = /^(\d{1,3}(?:\.\d{1,2})?)%$/.exec(text);
+  const pct = /^(\d{1,3}(?:\.\d{1,2})?)\s*%(?:\s+(?:discount|off))?$/i.exec(text);
   if (pct && Number(pct[1]) > 0 && Number(pct[1]) <= 100)
     return { scheme_type: "discount_percent", discount_pct: Number(pct[1]) };
   return null;
+}
+
+// Recover explicit offers only from the verified quote for this order line.
+function schemesInEvidence(evidence: string) {
+  return Array.from(
+    evidence.matchAll(/(?<![\d.])\b(?:buy\s+\d{1,6}\s*,?\s*get\s+\d{1,6}\s+free\b|\d{1,6}\s*\+\s*\d{1,6}\b|\d{1,3}(?:\.\d{1,2})?\s*%(?:\s+(?:discount|off)\b)?)/gi),
+    (match) => match[0],
+  );
 }
 
 export function readPob(value: unknown): PobDocument {
@@ -198,13 +209,32 @@ export function normalizePob(
         ? amountFromMinor(decimalMinorUnits(raw.stated_unit_price) ?? 0n)
         : null;
     const status = numericEvidence ? (raw.status ?? "Unknown") : "Unknown";
-    const schemeMention =
+    const suppliedScheme =
       typeof raw.scheme_mention === "string" && raw.scheme_mention.trim()
         ? raw.scheme_mention.trim().slice(0, 120)
         : null;
+    const sourceSchemes = evidence ? schemesInEvidence(evidence) : [];
+    const suppliedTerms = parseSchemeMention(suppliedScheme);
+    const quotedText = evidence?.toLowerCase();
+    const orderQuote =
+      quotedText?.includes(mention.toLowerCase()) ||
+      (product && quotedText?.includes(product.name.toLowerCase()));
+    const recoveredScheme =
+      orderQuote && sourceSchemes.length === 1 && /\+|free\b|discount\b|off\b/i.test(sourceSchemes[0]!)
+        ? sourceSchemes[0]!
+        : null;
+    const schemeMention = raw.scheme_declined
+      ? null
+      : suppliedTerms
+        ? suppliedScheme
+        : (recoveredScheme ?? suppliedScheme);
     const parsedMention = parseSchemeMention(schemeMention);
+    const verifiedScheme =
+      orderQuote && parsedMention !== null && sourceSchemes.some(
+        (source) => JSON.stringify(parseSchemeMention(source)) === JSON.stringify(parsedMention),
+      );
     const eligible =
-      productId && parsedMention
+      productId && parsedMention && verifiedScheme
         ? schemes.filter(
             (scheme) =>
               scheme.product_id === productId &&
@@ -220,7 +250,7 @@ export function normalizePob(
     const selectedId =
       typeof raw.scheme_id === "string" && eligible.some((scheme) => scheme.id === raw.scheme_id)
         ? raw.scheme_id
-        : eligible.length === 1
+        : eligible.length === 1 && sourceSchemes.length === 1
           ? (eligible[0]?.id ?? null)
           : null;
     const selected = eligible.find((scheme) => scheme.id === selectedId) ?? null;
@@ -237,6 +267,8 @@ export function normalizePob(
     });
     const warnings: string[] = [];
     if (schemeMention && !parsedMention) warnings.push("Unrecognized scheme mention");
+    else if (schemeMention && !verifiedScheme) warnings.push("Scheme terms are missing from the order evidence");
+    else if (!selected && !raw.scheme_declined && sourceSchemes.length > 1) warnings.push("Multiple scheme terms in order evidence. Review the source quote.");
     else if (schemeMention && eligible.length === 0) warnings.push("scheme not in master");
     else if (eligible.length > 1 && !selectedId) warnings.push("Ambiguous scheme match");
     if (
@@ -252,6 +284,7 @@ export function normalizePob(
       quantity,
       scheme_mention: schemeMention,
       scheme_id: selectedId,
+      ...(raw.scheme_declined ? { scheme_declined: true as const } : {}),
       status,
       free_quantity:
         parsedMention?.scheme_type === "free_goods" && !selected ? null : calculation.freeQuantity,
@@ -273,7 +306,8 @@ export type PobTotals = {
   approved_calls: number;
   booked_calls: number;
   booked_lines: number;
-  booked_value: number | null;
+  missing_ptr_lines: number;
+  booked_value: number;
 };
 export type HierarchyRow = {
   id: string;
@@ -282,17 +316,41 @@ export type HierarchyRow = {
   full_name: string;
   employee_code: string | null;
 };
+
+export function dashboardTeamOptions(viewerId: string, hierarchy: HierarchyRow[]) {
+  const members = new Map(hierarchy.filter((row) => row.id !== viewerId).map((row) => [row.id, row]));
+  const children = new Map<string, HierarchyRow[]>();
+  const nameCounts = new Map<string, number>();
+  for (const row of members.values()) {
+    const parent = row.reports_to && members.has(row.reports_to) ? row.reports_to : viewerId;
+    const siblings = children.get(parent) ?? [];
+    siblings.push(row);
+    children.set(parent, siblings);
+    nameCounts.set(row.full_name, (nameCounts.get(row.full_name) ?? 0) + 1);
+  }
+  const options: { id: string; name: string; depth: number }[] = [];
+  function append(parent: string, depth: number) {
+    const group = children.get(parent) ?? [];
+    for (const row of group.sort((a, b) => a.full_name.localeCompare(b.full_name) || a.id.localeCompare(b.id))) {
+      const name = (nameCounts.get(row.full_name) ?? 0) > 1
+        ? `${row.full_name} (${row.employee_code || row.id.slice(-8)})`
+        : row.full_name;
+      options.push({ id: row.id, name, depth });
+      append(row.id, depth + 1);
+    }
+  }
+  append(viewerId, 0);
+  return options;
+}
 export type PobRollupRow = PobTotals & { profile_id: string | null; label: string; role: string };
 
-const ZERO: PobTotals = { approved_calls: 0, booked_calls: 0, booked_lines: 0, booked_value: 0 };
+const ZERO: PobTotals = { approved_calls: 0, booked_calls: 0, booked_lines: 0, missing_ptr_lines: 0, booked_value: 0 };
 function addTotals(target: PobTotals, value: PobTotals) {
   target.approved_calls += value.approved_calls;
   target.booked_calls += value.booked_calls;
   target.booked_lines += value.booked_lines;
-  target.booked_value =
-    target.booked_value === null || value.booked_value === null
-      ? null
-      : Math.round((target.booked_value + value.booked_value) * 100) / 100;
+  target.missing_ptr_lines += value.missing_ptr_lines;
+  target.booked_value = Math.round((target.booked_value + value.booked_value) * 100) / 100;
 }
 
 export function sumPobTotals(ids: Iterable<string>, totals: Map<string, PobTotals>): PobTotals {
@@ -340,18 +398,9 @@ export function rollUpByDirectReport(
         }
     }
     const sum = sumPobTotals(subtree, totals);
-    const labels: Record<string, string> = {
-      asm: "ASM",
-      rsm: "RSM",
-      zsm: "ZSM",
-      nsm: "NSM",
-      admin: "Admin",
-      manager: "Manager",
-      mr: "MR",
-    };
     return {
       profile_id: child.id,
-      label: `${labels[child.role] ?? child.role} · ${child.full_name}`,
+      label: child.full_name,
       role: child.role,
       ...sum,
     };

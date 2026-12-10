@@ -2,7 +2,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { queryOptions, useQueryClient, useSuspenseQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowLeft, CheckCircle2, HelpCircle, Loader2, Save, Trash2 } from "lucide-react";
+import { ArrowLeft, CheckCircle2, HelpCircle, Loader2, Save, Trash2, FileText } from "lucide-react";
 import { toast } from "sonner";
 import { AppShell, StatusBadge, fmtDate, fmtDateTime } from "@/components/AppShell";
 import { Button } from "@/components/ui/button";
@@ -14,12 +14,12 @@ import { ReportIntelligence } from "@/components/ReportIntelligence";
 import { readIntelligence } from "@/lib/report-intelligence";
 import { ReportEffectiveness } from "@/components/ReportEffectiveness";
 import { readEffectiveness } from "@/lib/report-effectiveness";
-import { readPob } from "@/lib/pob";
+import { normalizePob, readPob } from "@/lib/pob";
 import { removeLocalReview } from "@/lib/local-drafts";
 import { ReportPob } from "@/components/ReportPob";
 
-const masterQ = queryOptions({ queryKey: ["master"], queryFn: () => getMasterData(), staleTime: Infinity });
-const reportQ = (id: string) => queryOptions({ queryKey: ["report", id], queryFn: () => getReport({ data: { id } }) });
+const masterQ = (userId: string) => queryOptions({ queryKey: ["master", userId], queryFn: () => getMasterData() });
+const reportQ = (userId: string, id: string) => queryOptions({ queryKey: ["report", userId, id], queryFn: () => getReport({ data: { id } }) });
 
 export const Route = createFileRoute("/_authenticated/review/$id")({
   head: () => ({
@@ -34,8 +34,8 @@ export const Route = createFileRoute("/_authenticated/review/$id")({
   }),
   loader: ({ context, params }) =>
     Promise.all([
-      context.queryClient.ensureQueryData(masterQ),
-      context.queryClient.ensureQueryData(reportQ(params.id)),
+      context.queryClient.ensureQueryData(masterQ(context.user.id)),
+      context.queryClient.ensureQueryData(reportQ(context.user.id, params.id)),
     ]),
   component: Review,
 });
@@ -74,14 +74,14 @@ function Field({ label, known, required, children }: { label: string; known: boo
 function Review() {
   const { id } = Route.useParams();
   const { user } = Route.useRouteContext();
-  const { data: master } = useSuspenseQuery(masterQ);
-  const { data } = useSuspenseQuery(reportQ(id));
+  const { data: master } = useSuspenseQuery(masterQ(user.id));
+  const { data } = useSuspenseQuery(reportQ(user.id, id));
   const r = data.report;
   useEffect(() => {
     if (r.status === "approved" && r.can_edit) clearReviewReceipt(user.id, r.id);
   }, [r.status, r.can_edit, r.id, user.id]);
   if (r.status === "approved" || !r.can_edit) return <ReadOnlyReportView data={data} />;
-  return <DraftForm key={r.updated_at} data={data} master={master} />;
+  return <DraftForm key={`${user.id}:${r.id}:${r.updated_at}`} data={data} master={master} />;
 }
 
 type ReportData = Awaited<ReturnType<typeof getReport>>;
@@ -111,7 +111,8 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
   const [fuDue, setFuDue] = useState(r.follow_up_due ?? "");
   const [intelligence, setIntelligence] = useState(() => readIntelligence(r.intelligence));
   const [effectiveness, setEffectiveness] = useState(() => readEffectiveness(r.effectiveness));
-  const [pob, setPob] = useState(() => readPob(Reflect.get(r, "pob")));
+  const [pobInput, setPob] = useState(() => readPob(Reflect.get(r, "pob")));
+  const pob = normalizePob(pobInput, r.original_note, callDate, master.products, master.schemes);
   const [busy, setBusy] = useState<"save" | "approve" | null>(null);
   const save = useServerFn(saveReport);
   const del = useServerFn(deleteDraft);
@@ -160,7 +161,12 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
         </Link>
         <StatusBadge status="draft" />
       </div>
-      <h1 className="mb-3 text-2xl font-semibold">Review draft</h1>
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-semibold sm:text-3xl">Review draft</h1>
+        <span className="rounded-full bg-primary-soft px-3 py-1.5 text-xs font-bold text-primary">
+          {4 - missing.length} of 4 required fields ready
+        </span>
+      </div>
 
       {questions.length > 0 && (
         <div className="mb-3 rounded-2xl border border-warning/30 bg-warning-soft p-4">
@@ -175,7 +181,25 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
         </div>
       )}
 
-      <div className="space-y-3">
+      <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(18rem,0.65fr)]">
+        <aside className="rounded-2xl border bg-card p-4 shadow-card lg:sticky lg:top-24 lg:col-start-2 lg:row-start-1 lg:max-h-[calc(100vh-12rem)] lg:overflow-auto">
+          <details open>
+            <summary className="cursor-pointer font-display text-sm font-semibold">
+              <FileText className="mr-2 inline size-4 text-primary" aria-hidden="true" />
+              Original note
+            </summary>
+            <p className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-muted p-3 text-sm leading-relaxed">{r.original_note}</p>
+            {r.original_voice_transcript && <OriginalVoiceTranscript text={r.original_voice_transcript} />}
+            {r.normalized_note && r.normalized_note !== r.original_note && (
+              <details className="mt-3">
+                <summary className="cursor-pointer text-xs font-semibold">Normalized note &middot; glossary {r.glossary_version}</summary>
+                <p className="mt-1 whitespace-pre-wrap break-words text-sm">{r.normalized_note}</p>
+              </details>
+            )}
+            <p className="mt-3 text-xs text-muted-foreground">Created {fmtDateTime(r.created_at)} &middot; {r.edit_count} edits</p>
+          </details>
+        </aside>
+        <div className="min-w-0 space-y-3 lg:col-start-1 lg:row-start-1">
         <Field label="Doctor" known={!!doctorId} required>
           {r.original_doctor_mention && <p className="mb-2 text-sm text-muted-foreground">Original mention: “{r.original_doctor_mention}”</p>}
           <DoctorSelection doctors={master.doctors} value={doctorId} onChange={setDoctorId} suggestedIds={doctorChoices} />
@@ -184,6 +208,7 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
               {doctor.specialty ?? "Specialty unknown"} · {doctor.clinic ?? "Clinic unknown"} · {doctor.city}
             </p>
           )}
+          {doctor && <Link to="/history" search={{ doctorId: doctor.id, status: "approved" }} className="mt-2 inline-block text-sm font-semibold text-primary underline">View doctor&#39;s call history</Link>}
         </Field>
 
         <Field label="Call date" known={validDate} required>
@@ -216,16 +241,16 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
         </Field>
 
         <Field label="Purpose of visit" known={!!purpose.trim()} required>
-          <input className={inputCls} value={purpose} onChange={(e) => setPurpose(e.target.value)} placeholder="Not stated in note" />
+          <input aria-label="Purpose of visit" className={inputCls} value={purpose} onChange={(e) => { setPurpose(e.target.value); }} placeholder="Not stated in note" />
         </Field>
         <Field label="Doctor feedback & questions" known={!!feedback.trim()}>
-          <textarea rows={3} className={inputCls} value={feedback} onChange={(e) => setFeedback(e.target.value)} placeholder="Not stated in note" />
+          <textarea aria-label="Doctor feedback & questions" rows={3} className={inputCls} value={feedback} onChange={(e) => { setFeedback(e.target.value); }} placeholder="Not stated in note" />
         </Field>
         <Field label="Materials / information requested" known={!!materials.trim()}>
-          <input className={inputCls} value={materials} onChange={(e) => setMaterials(e.target.value)} placeholder="Not stated in note" />
+          <input aria-label="Materials / information requested" className={inputCls} value={materials} onChange={(e) => { setMaterials(e.target.value); }} placeholder="Not stated in note" />
         </Field>
         <Field label="Follow-up" known={!!fuAction.trim()}>
-          <input className={inputCls} value={fuAction} onChange={(e) => setFuAction(e.target.value)} placeholder="Action (not stated)" />
+          <input aria-label="Follow-up action" className={inputCls} value={fuAction} onChange={(e) => { setFuAction(e.target.value); }} placeholder="Action (not stated)" />
           <label className="mt-2 block text-xs text-muted-foreground">
             Due date
             <input type="date" className={inputCls} value={fuDue} onChange={(e) => setFuDue(e.target.value)} />
@@ -238,12 +263,6 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
         {readPob(Reflect.get(r, "ai_pob")).lines.length > 0 && <details className="border-b py-3"><summary className="cursor-pointer text-sm font-semibold">Original POB extraction</summary><ReportPob value={readPob(Reflect.get(r, "ai_pob"))} products={master.products} schemes={master.schemes} originalNote={r.original_note} callDate={r.call_date_only} /></details>}
         {r.ai_intelligence && <details className="border-y py-3"><summary className="cursor-pointer text-sm font-semibold">Original intelligence extraction</summary><ReportIntelligence value={readIntelligence(r.ai_intelligence)} /></details>}
         {r.ai_effectiveness && <details className="border-b py-3"><summary className="cursor-pointer text-sm font-semibold">Original effectiveness extraction</summary><ReportEffectiveness value={readEffectiveness(r.ai_effectiveness)} /></details>}
-        <details className="rounded-2xl bg-muted p-4">
-          <summary className="cursor-pointer text-sm font-semibold">Original note (kept for audit)</summary>
-          <p className="mt-2 whitespace-pre-wrap text-sm">{r.original_note}</p>
-          {r.normalized_note && r.normalized_note !== r.original_note && <div className="mt-3"><p className="text-xs font-semibold">Normalized note · glossary {r.glossary_version}</p><p className="mt-1 whitespace-pre-wrap text-sm">{r.normalized_note}</p></div>}
-          <p className="mt-2 text-xs text-muted-foreground">Created {fmtDateTime(r.created_at)} · {r.edit_count} edits</p>
-        </details>
         <button
           onClick={async () => {
             if (!confirm("Delete this draft?")) return;
@@ -256,9 +275,10 @@ function DraftForm({ data, master }: { data: ReportData; master: Master }) {
         >
           <Trash2 className="h-4 w-4" /> Delete draft
         </button>
+        </div>
       </div>
 
-      <div className="fixed inset-x-0 bottom-16 z-30 border-t bg-card/95 p-3 backdrop-blur">
+      <div className="fixed inset-x-0 bottom-16 md:bottom-0 z-30 border-t bg-card/95 p-3 backdrop-blur">
         <div className="mx-auto max-w-xl">
           {missing.length > 0 && <p className="mb-2 text-center text-xs text-warning">Needed to approve: {missing.join(", ")}</p>}
           <div className="grid grid-cols-[1fr_2fr] gap-2">
@@ -315,6 +335,7 @@ function ReadOnlyReportView({ data }: { data: ReportData }) {
       <div className="mt-3 rounded-2xl bg-muted p-4">
         <div className="text-sm font-semibold">Original note</div>
         <p className="mt-1 whitespace-pre-wrap text-sm">{r.original_note}</p>
+        {r.original_voice_transcript && <OriginalVoiceTranscript text={r.original_voice_transcript} />}
         {r.normalized_note && r.normalized_note !== r.original_note && <div className="mt-3"><p className="text-xs font-semibold">Normalized note · glossary {r.glossary_version}</p><p className="mt-1 whitespace-pre-wrap text-sm">{r.normalized_note}</p></div>}
       </div>
       <div className="mt-3 rounded-2xl bg-card p-4 text-sm shadow-card">
@@ -334,5 +355,14 @@ function ReadOnlyReportView({ data }: { data: ReportData }) {
         )}
       </div>
     </AppShell>
+  );
+}
+
+function OriginalVoiceTranscript({ text }: { text: string }) {
+  return (
+    <details className="mt-3 text-sm">
+      <summary className="cursor-pointer font-semibold">Original voice transcription</summary>
+      <p className="mt-2 whitespace-pre-wrap break-words">{text}</p>
+    </details>
   );
 }

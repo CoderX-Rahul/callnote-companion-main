@@ -14,6 +14,27 @@ const money = (value: number | null) =>
     ? "Unknown"
     : new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" }).format(value);
 
+function OrderValue({ line }: { line: PobLine }) {
+  const ptr = line.unit_ptr_snapshot ?? null;
+  const value = line.ptr_line_value ?? null;
+  return (
+    <div className="rounded-xl bg-primary-soft p-3 text-sm text-primary">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <span className="font-semibold">Line value at PTR</span>
+        <strong className="font-display tabular-nums">{money(value)}</strong>
+      </div>
+      <p className="mt-1 text-xs">
+        {value !== null && ptr !== null && line.quantity !== null
+          ? `${line.quantity} paid × ${money(ptr)}${line.discount_pct_snapshot === null ? "" : `, less ${line.discount_pct_snapshot}%`}`
+          : [line.quantity === null && "Paid quantity missing", ptr === null && "Saved unit PTR missing"].filter(Boolean).join(" · ") || "Saved line value unavailable"}
+      </p>
+      {line.scheme_id && (line.free_quantity ?? 0) > 0 && (
+        <p className="mt-1 text-xs">{line.free_quantity} free units excluded from value</p>
+      )}
+    </div>
+  );
+}
+
 type Props = {
   value: PobDocument;
   products: ProductForPob[];
@@ -143,10 +164,16 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
                           : scheme?.scheme_type === "discount_percent"
                             ? `${scheme.discount_pct}%`
                             : null;
-                      update(index, { scheme_id: scheme?.id ?? null, scheme_mention: mention });
+                      update(index, {
+                        scheme_id: scheme?.id ?? null,
+                        scheme_mention: mention,
+                        scheme_declined: scheme ? undefined : true,
+                      });
                     }}
                   >
-                    <option value="">No scheme / unstated</option>
+                    <option value="">
+                      {line.scheme_mention ? "Mentioned, no catalog scheme applied" : "No scheme applied"}
+                    </option>
                     {choices.map((scheme) => (
                       <option key={scheme.id} value={scheme.id}>
                         {scheme.label}
@@ -154,16 +181,11 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
                     ))}
                   </select>
                 </label>
-                <div className="grid grid-cols-2 gap-3 text-sm">
-                  <div>
-                    Free units{" "}
-                    <div className="font-semibold">{line.free_quantity ?? "Unknown"}</div>
-                  </div>
-                  <div>
-                    Line value at PTR{" "}
-                    <div className="font-semibold">{money(line.ptr_line_value ?? null)}</div>
-                  </div>
-                </div>
+                {line.scheme_mention && (
+                  <p className="text-sm">Scheme mentioned in draft: {line.scheme_mention}</p>
+                )}
+                <p className="text-sm">Free units: {line.free_quantity ?? "Unknown"}</p>
+                <OrderValue line={line} />
                 <label className="block text-sm">
                   Evidence from original note
                   <textarea
@@ -195,7 +217,7 @@ export function ReportPob({ value, products, schemes, originalNote, callDate, on
                   {line.free_quantity ?? "Unknown"}
                 </div>
                 <div>Unit PTR: {money(line.unit_ptr_snapshot ?? null)}</div>
-                <div>Value at PTR: {money(line.ptr_line_value ?? null)}</div>
+                <OrderValue line={line} />
                 <div>Evidence: {line.evidence ?? "Unknown"}</div>
                 {line.warnings.map((warning) => (
                   <div className="text-warning" key={warning}>

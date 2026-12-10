@@ -10,11 +10,13 @@ interface PobQuery<T> extends PromiseLike<Result<T>> {
   range(from: number, to: number): PobQuery<T>;
 }
 type PobDb = {
-  from(table: "products"): PobQuery<(ProductForPob & { category: string | null })[]>;
-  from(table: "product_schemes"): PobQuery<ProductScheme[]>;
   from(table: "mr_profiles"): PobQuery<HierarchyRow[]>;
   rpc(
-    name: "pob_monthly_ptr_totals",
+    name: "company_catalog",
+    args: { p_organization_id: string },
+  ): PromiseLike<Result<CompanyCatalog>>;
+  rpc(
+    name: "pob_monthly_ptr_coverage",
     args: Record<string, unknown>,
   ): PromiseLike<
     Result<
@@ -23,7 +25,8 @@ type PobDb = {
         approved_calls: number;
         booked_calls: number;
         booked_lines: number;
-        booked_value: number | string | null;
+        missing_ptr_lines: number;
+        booked_value: number | string;
       }[]
     >
   >;
@@ -46,20 +49,19 @@ export function pobReportUpdate(query: unknown, values: Record<string, unknown>)
   return (query as { update(values: Record<string, unknown>): PobReportUpdate }).update(values);
 }
 
-export async function loadPobCatalog(client: unknown) {
-  const extended = pobDb(client);
-  const [products, schemes] = await Promise.all([
-    extended.from("products").select("id,name,category,mrp,ptr").order("name"),
-    extended
-      .from("product_schemes")
-      .select(
-        "id,product_id,label,scheme_type,buy_qty,free_qty,discount_pct,active,valid_from,valid_to",
-      )
-      .order("label"),
-  ]);
-  if (products.error) throw products.error;
-  if (schemes.error) throw schemes.error;
-  return { products: products.data ?? [], schemes: schemes.data ?? [] };
+type CompanyCatalog = {
+  doctors: { id: string; name: string; specialty: string | null; clinic: string | null; city: string | null }[];
+  products: (ProductForPob & { category: string | null })[];
+  schemes: ProductScheme[];
+};
+
+export async function loadCompanyCatalog(client: unknown, organizationId: string) {
+  const { data, error } = await pobDb(client).rpc("company_catalog", {
+    p_organization_id: organizationId,
+  });
+  if (error) throw error;
+  if (!data) throw new Error("Company catalog unavailable.");
+  return data;
 }
 
 export async function loadPobHierarchy(
@@ -97,7 +99,7 @@ export async function fetchPobTotals(
   from: string,
   to: string,
 ) {
-  const { data, error } = await pobDb(client).rpc("pob_monthly_ptr_totals", {
+  const { data, error } = await pobDb(client).rpc("pob_monthly_ptr_coverage", {
     p_organization_id: organizationId,
     p_profile_ids: profileIds,
     p_from: from,
@@ -110,7 +112,8 @@ export async function fetchPobTotals(
       approved_calls: Number(row.approved_calls),
       booked_calls: Number(row.booked_calls),
       booked_lines: Number(row.booked_lines),
-      booked_value: row.booked_value == null ? null : Number(row.booked_value),
+      missing_ptr_lines: Number(row.missing_ptr_lines),
+      booked_value: Number(row.booked_value),
     });
   return result;
 }

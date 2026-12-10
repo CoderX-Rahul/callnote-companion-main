@@ -10,9 +10,16 @@ import { exportApprovedCsv, getMasterData, listReports } from "@/lib/reports.fun
 import { z } from "zod";
 import { safeDate, todayIST } from "@/lib/report-rules";
 
-const masterQ = queryOptions({ queryKey: ["master"], queryFn: () => getMasterData(), staleTime: Infinity });
+const masterQ = (userId: string) => queryOptions({ queryKey: ["master", userId], queryFn: () => getMasterData() });
 
-type HistorySearch = { team?: string | undefined; from?: string | undefined; to?: string | undefined };
+type HistorySearch = {
+  team?: string | undefined;
+  from?: string | undefined;
+  to?: string | undefined;
+  doctorId?: string | undefined;
+  status?: "all" | "draft" | "approved" | undefined;
+  unpriced?: boolean | undefined;
+};
 
 export const Route = createFileRoute("/_authenticated/history")({
   head: () => ({
@@ -26,11 +33,14 @@ export const Route = createFileRoute("/_authenticated/history")({
     ],
   }),
   validateSearch: (search: Record<string, unknown>): HistorySearch => ({
-    team: z.string().uuid().optional().catch(undefined).parse(search["team"]),
+    team: z.guid().optional().catch(undefined).parse(search["team"]),
     from: typeof search["from"] === "string" ? safeDate(search["from"]) ?? undefined : undefined,
     to: typeof search["to"] === "string" ? safeDate(search["to"]) ?? undefined : undefined,
+    doctorId: typeof search["doctorId"] === "string" ? search["doctorId"] : undefined,
+    status: z.enum(["all", "draft", "approved"]).optional().catch(undefined).parse(search["status"]),
+    unpriced: search["unpriced"] === true || undefined,
   }),
-  loader: ({ context }) => context.queryClient.ensureQueryData(masterQ),
+  loader: ({ context }) => context.queryClient.ensureQueryData(masterQ(context.user.id)),
   component: HistoryPage,
 });
 
@@ -38,21 +48,23 @@ const field = "h-12 w-full rounded-xl border bg-card px-3 text-base";
 
 function HistoryPage() {
   const search = Route.useSearch();
-  return <HistoryResults key={JSON.stringify(search)} {...search} />;
+  const { user } = Route.useRouteContext();
+  return <HistoryResults key={`${user.id}:${JSON.stringify(search)}`} {...search} userId={user.id} />;
 }
 
-function HistoryResults({ team, from: initialFrom, to: initialTo }: ReturnType<typeof Route.useSearch>) {
-  const { data: master } = useSuspenseQuery(masterQ);
+function HistoryResults({ team, from: initialFrom, to: initialTo, doctorId: initialDoctor, status: initialStatus, unpriced, userId }: ReturnType<typeof Route.useSearch> & { userId: string }) {
+  const { data: master } = useSuspenseQuery(masterQ(userId));
   const [q, setQ] = useState("");
-  const [status, setStatus] = useState<"all" | "draft" | "approved">("all");
-  const [doctorId, setDoctorId] = useState("");
+  const [status, setStatus] = useState<"all" | "draft" | "approved">(initialStatus ?? "all");
+  const [doctorId, setDoctorId] = useState(initialDoctor ?? "");
   const [from, setFrom] = useState(initialFrom ?? "");
   const [to, setTo] = useState(initialTo ?? "");
   const [page, setPage] = useState(0);
   const [exporting, setExporting] = useState(false);
-  const filters = { page, q, status, team, doctorId: doctorId || undefined, from: from || undefined, to: to || undefined };
+  const reportFilters = { q, team, doctorId: doctorId || undefined, from: from || undefined, to: to || undefined, unpriced };
+  const filters = { ...reportFilters, page, status };
   const { data, isFetching, isError, refetch } = useQuery({
-    queryKey: ["reports", filters],
+    queryKey: ["reports", userId, filters],
     queryFn: () => listReports({ data: filters }),
   });
   const exportFn = useServerFn(exportApprovedCsv);
@@ -60,13 +72,19 @@ function HistoryResults({ team, from: initialFrom, to: initialTo }: ReturnType<t
   async function doExport() {
     setExporting(true);
     try {
-      const csv = await exportFn({ data: { team } });
-      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+      const csv = await exportFn({ data: reportFilters });
+      if (!csv.includes("\n")) {
+        toast.info("No approved reports match these filters.");
+        return;
+      }
+      const url = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
       const a = document.createElement("a");
       a.href = url;
       a.download = `fieldiq-approved-${todayIST()}.csv`;
+      document.body.append(a);
       a.click();
-      URL.revokeObjectURL(url);
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
       toast.error("Export failed");
     } finally {
@@ -77,19 +95,20 @@ function HistoryResults({ team, from: initialFrom, to: initialTo }: ReturnType<t
   return (
     <AppShell>
       <PageHeader
-        title={team ? "Team call history" : "Call history"}
+        title={unpriced ? "Unpriced booked orders" : team ? "Team call history" : "Call history"}
+        {...(unpriced ? { subtitle: "Approved reports with booked lines missing a saved PTR value" } : {})}
         action={
-          <Button variant="outline" className="h-11 rounded-xl" disabled={exporting} onClick={doExport}>
-            <Download className="h-4 w-4" /> {exporting ? "Exporting…" : "CSV"}
+          <Button variant="outline" className="h-11 rounded-xl" disabled={exporting || status === "draft"} onClick={doExport}>
+            <Download className="h-4 w-4" /> {exporting ? "Exporting…" : "Approved CSV"}
           </Button>
         }
       />
-      {team && <Link to="/history" search={{ team: undefined, from: undefined, to: undefined }} className="mb-3 inline-block text-sm font-semibold text-primary underline">Show all accessible reports</Link>}
+      {(team || unpriced || initialDoctor) && <Link to="/history" search={{}} className="mb-3 inline-block text-sm font-semibold text-primary underline">Show all accessible reports</Link>}
       <div className="relative">
         <Search className="absolute left-3 top-3.5 h-5 w-5 text-muted-foreground" />
         <input className={field + " pl-10"} placeholder="Search doctor, purpose, note" value={q} onChange={(e) => { setQ(e.target.value); setPage(0); }} />
       </div>
-      <div className="mt-2 grid grid-cols-3 gap-2">
+      {!unpriced && <div className="mt-2 grid grid-cols-3 gap-2">
         {(["all", "draft", "approved"] as const).map((s) => (
           <button
             key={s}
@@ -99,8 +118,8 @@ function HistoryResults({ team, from: initialFrom, to: initialTo }: ReturnType<t
             {s}
           </button>
         ))}
-      </div>
-      <select className={field + " mt-2"} value={doctorId} onChange={(e) => { setDoctorId(e.target.value); setPage(0); }}>
+      </div>}
+      <select aria-label="Filter by doctor" className={field + " mt-2"} value={doctorId} onChange={(e) => { setDoctorId(e.target.value); setPage(0); }}>
         <option value="">All doctors</option>
         {master.doctors.map((d) => (
           <option key={d.id} value={d.id}>

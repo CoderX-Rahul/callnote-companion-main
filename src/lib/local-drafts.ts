@@ -1,14 +1,15 @@
 import { z } from "zod";
 import { generateClientDraftId } from "./draft-idempotency";
 
-const baseDraft = z.object({ id: z.string().uuid(), createdAt: z.number().finite() });
+const baseDraft = z.object({ id: z.guid(), createdAt: z.number().finite() });
 const draftSchema = z.discriminatedUnion("status", [
   baseDraft.extend({
     status: z.literal("queued"),
     note: z.string().max(5000),
+    originalVoiceTranscript: z.string().max(5000).optional(),
     message: z.string().optional(),
   }),
-  baseDraft.extend({ status: z.literal("review"), reportId: z.string().uuid() }),
+  baseDraft.extend({ status: z.literal("review"), reportId: z.guid() }),
 ]);
 export type LocalDraft = z.infer<typeof draftSchema>;
 type QueuedDraft = Extract<LocalDraft, { status: "queued" }>;
@@ -48,12 +49,13 @@ export function localDraftStore(storage: Storage, prefix: string) {
   };
 }
 
-export function newLocalDraft(note: string, previousCreatedAt = 0): QueuedDraft {
+export function newLocalDraft(note: string, previousCreatedAt = 0, originalVoiceTranscript?: string): QueuedDraft {
   return {
     id: generateClientDraftId(),
     createdAt: Math.max(Date.now(), previousCreatedAt + 1),
     status: "queued",
     note,
+    ...(originalVoiceTranscript ? { originalVoiceTranscript } : {}),
   };
 }
 

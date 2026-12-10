@@ -217,11 +217,12 @@ describe("reports.functions.ts guard", () => {
     expect(src).toContain("mr_profile_id: context.profile.id");
   });
 
-  it("uses owner-only scope on every modifying endpoint query", () => {
+  it("uses owner-only scope for report edits and passes verified identity to follow-up approval", () => {
     const body = (name: string) => src.split(`export const ${name} =`)[1]?.split("export const ")[0] ?? "";
     expect(body("saveReport").match(/\bscopedOwn\(/g)?.length).toBe(2);
     expect(body("deleteDraft")).toMatch(/scopedOwn\(/);
-    expect(body("setFollowUpDone")).toMatch(/scopedOwn\(/);
+    expect(body("setFollowUpDone")).toContain('rpc("set_follow_up_done"');
+    expect(body("setFollowUpDone")).toContain("p_actor_user_id: context.userId");
   });
 
   it("applies the live-report filter centrally to both read and owner scopes", () => {

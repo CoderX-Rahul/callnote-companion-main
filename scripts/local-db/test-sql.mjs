@@ -25,6 +25,9 @@ const requiredTests = [
   "src/test/phase4a-schema.integration.sql",
   "src/test/phase4a3-idempotent-drafts.integration.sql",
   "src/test/phase4b-pob.integration.sql",
+  "src/test/overdue-follow-up.integration.sql",
+  "src/test/company-catalog.integration.sql",
+  "src/test/voice-transcript.integration.sql",
 ];
 const optionalHierarchyTest = "src/test/phase4a2-hierarchy.integration.sql";
 const missing = requiredTests.filter((relativePath) => !existsSync(resolve(REPO_ROOT, relativePath)));

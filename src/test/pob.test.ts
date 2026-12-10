@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   computePobLine,
+  dashboardTeamOptions,
   EXTRACTION_SCHEMA_VERSION,
   normalizePob,
   parseSchemeMention,
@@ -108,11 +109,17 @@ describe("POB calculations and normalization", () => {
       free_qty: 1,
     });
     expect(parseSchemeMention("5%")).toEqual({ scheme_type: "discount_percent", discount_pct: 5 });
+    expect(parseSchemeMention("5 % discount")).toEqual({
+      scheme_type: "discount_percent",
+      discount_pct: 5,
+    });
+    expect(parseSchemeMention("10+1 free")).toEqual(parseSchemeMention("10+1"));
+    expect(parseSchemeMention("5% off")).toEqual(parseSchemeMention("5%"));
     expect(parseSchemeMention("special offer")).toBeNull();
   });
 
   it("keeps only verbatim evidence, known IDs, valid schemes, and recalculated snapshots", () => {
-    const note = "Booked 20 Cardiovex with a 10+1 offer at Rs 0.10.";
+    const note = "Booked 20 Cardiovex with buy 10, get 1 free at Rs 0.10.";
     const result = normalizePob(
       {
         lines: [
@@ -121,9 +128,9 @@ describe("POB calculations and normalization", () => {
             candidate_ids: ["P1", "bad"],
             quantity: 20,
             status: "Booked",
-            scheme_mention: "10+1",
+            scheme_mention: "buy 10, get 1 free",
             stated_unit_price: 0.1,
-            evidence: "Booked 20 Cardiovex with a 10+1 offer",
+            evidence: "Booked 20 Cardiovex with buy 10, get 1 free",
           },
         ],
       },
@@ -169,6 +176,26 @@ describe("POB calculations and normalization", () => {
       evidence: null,
       line_value: null,
     });
+  });
+
+  it("recovers a quoted offer omitted by AI and rejects conflicting scheme terms", () => {
+    const evidence = "Booked 20 Cardiovex with buy 10, get 1 free";
+    const line = {
+      mention: "Cardiovex",
+      candidate_ids: ["P1"],
+      quantity: 20,
+      status: "Booked" as const,
+      evidence,
+    };
+    const normalize = (patch: Parameters<typeof normalizePob>[0]["lines"][number] = {}) =>
+      normalizePob({ lines: [{ ...line, ...patch }] }, evidence, "2026-11-17", products, schemes).lines[0];
+    expect(normalize()).toMatchObject({ scheme_id: schemes[0]?.id, free_quantity: 2 });
+    expect(normalize({ scheme_mention: "5%" })).toMatchObject({
+      scheme_id: null,
+      warnings: ["Scheme terms are missing from the order evidence"],
+    });
+    expect(normalize({ scheme_declined: true })).toMatchObject({ scheme_id: null, scheme_mention: null });
+    expect(normalize({ evidence: "Booked 20 Cardiovex" })?.scheme_id).toBeNull();
   });
 
   it("flags missing, ambiguous and date-invalid scheme matches", () => {
@@ -230,16 +257,17 @@ describe("POB calculations and normalization", () => {
       { id: "u", reports_to: null, role: "mr", full_name: "Unassigned MR", employee_code: "U" },
     ];
     const totals = {
-      a: { approved_calls: 1, booked_calls: 1, booked_lines: 1, booked_value: 10 },
-      m: { approved_calls: 2, booked_calls: 1, booked_lines: 2, booked_value: 20 },
-      u: { approved_calls: 3, booked_calls: 0, booked_lines: 0, booked_value: 0 },
+      a: { approved_calls: 1, booked_calls: 1, booked_lines: 1, missing_ptr_lines: 0, booked_value: 10 },
+      m: { approved_calls: 2, booked_calls: 1, booked_lines: 2, missing_ptr_lines: 1, booked_value: 20 },
+      u: { approved_calls: 3, booked_calls: 0, booked_lines: 0, missing_ptr_lines: 0, booked_value: 0 },
     };
     expect(rollUpByDirectReport(rows[0]!, rows, totals)).toMatchObject([
       {
-        label: "ASM · Area A",
+        label: "Area A",
         approved_calls: 3,
         booked_calls: 2,
         booked_lines: 3,
+        missing_ptr_lines: 1,
         booked_value: 30,
       },
       { label: "Unassigned", approved_calls: 3 },
@@ -248,6 +276,17 @@ describe("POB calculations and normalization", () => {
       label: rows[2]!.full_name,
       approved_calls: 2,
     });
+  });
+
+  it("lists team members once, nesting reports and distinguishing people with the same name", () => {
+    const manager = { id: "asm-b", reports_to: "rsm", role: "asm", full_name: "Dev Area Sales Manager B", employee_code: "ASM-B" };
+    const rep = { id: "mr-b1", reports_to: manager.id, role: "mr", full_name: "Dev MR", employee_code: "MR-B1" };
+    const viewer = { id: "rsm", reports_to: null, role: "rsm", full_name: "Regional Manager", employee_code: "RSM" };
+    expect(dashboardTeamOptions(viewer.id, [viewer, manager, rep, manager, { ...rep, id: "mr-b2", employee_code: "MR-B2" }])).toEqual([
+      { id: manager.id, name: manager.full_name, depth: 0 },
+      { id: rep.id, name: "Dev MR (MR-B1)", depth: 1 },
+      { id: "mr-b2", name: "Dev MR (MR-B2)", depth: 1 },
+    ]);
   });
 });
 
